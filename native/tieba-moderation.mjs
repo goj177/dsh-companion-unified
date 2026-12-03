@@ -59,7 +59,7 @@ export class NativeTiebaModeration {
         try{bar=canonicalBar(name)}catch{continue}
         if(seen.has(bar))continue
         seen.add(bar)
-        const role=await this.tieba.currentForumRole(bar)
+        const role=await this.tieba.currentForumRole(bar,{timeout_ms:15000})
         stillBound()
         scan.checked++
         if(role.account_uid!==account){scan.unverified++;continue}

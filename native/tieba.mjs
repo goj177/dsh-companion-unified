@@ -308,12 +308,12 @@ export class NativeTieba{
       if(this.forumRoles.size>64)this.forumRoles.delete(this.forumRoles.keys().next().value)}
     return {...listed,forum_role:role??{bar,role:'unknown'}}
   }
-  async currentForumRole(bar){
+  async currentForumRole(bar,{timeout_ms=4000}={}){
     bar=barName(bar)
     const scope=currentRunScope(),uid=accountSourceUid(this.store,'tieba',this._settings().value.account_entity_id)
     const known=this.forumRoles?.get(uid+':'+canonicalBar(bar))
     if(known&&this._now()-known.checked_at<30000)return known
-    const timeout=AbortSignal.timeout(4000),signal=scope?.signal?AbortSignal.any([scope.signal,timeout]):timeout
+    const timeout=AbortSignal.timeout(timeout_ms),signal=scope?.signal?AbortSignal.any([scope.signal,timeout]):timeout
     try{return await withRunScope({...scope,signal},async()=>{
       const cred=await this._credential()
       // The role check reuses the public forum page, but a failed optional read

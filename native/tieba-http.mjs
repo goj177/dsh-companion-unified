@@ -51,8 +51,9 @@ export function parseTiebaForumRole(data,bar,account_uid,checked_at){
   const {user,forum}=data.data??data
   if(!account_uid||String(user?.id??'')!==account_uid||String(user.is_login)!=='1'||forum?.name!==bar)return null
   const manager=String(user.is_manager),staff=String(user.is_bawu)
-  if(!['0','1'].includes(manager)||!['0','1'].includes(staff))return null
   const listed=Array.isArray(forum.managers)&&forum.managers.some(entry=>String(entry?.id??'')===account_uid)
+  if(manager==='2'&&staff==='1'&&!listed)return {bar,account_uid,role:'assistant_moderator',checked_at,source:'tieba_official_forum'}
+  if(!['0','1'].includes(manager)||!['0','1'].includes(staff))return null
   if(listed&&manager==='0'&&staff==='0')return null
   const role=listed?'bar_owner':manager==='1'?'moderator_title_unverified':staff==='1'?'assistant_moderator':'ordinary_user'
   return {bar,account_uid,role,checked_at,source:'tieba_official_forum'}
