@@ -13,6 +13,7 @@ try{
   assert.equal(result.initialized,true);assert.equal(result.profiles,4);assert.equal(result.channels_enabled,false)
   assert.equal(store.getDocument('activity').value.budget.daily_wake_limit,18);assert.equal(store.getDocument('activity').value.budget.daily_token_limit,300000);assert.equal(store.getDocument('activity').value.enabled,false)
   for(const platform of ['qq','bilibili','tieba'])assert.equal(store.getDocument(platform).value.enabled,false)
+  assert.equal(store.getDocument('qq').value.qq.conversation.split_final_reply,false)
   assert.equal(store.getDocument('bilibili-inbox').value.enabled,false);assert.deepEqual(store.getDocument('bilibili-inbox').value.channels,[])
   const hormone=store.getDocument('hormone').value;assert.equal(hormone.enabled,true);assert.equal(hormone.mode,'active');assert.equal(hormone.policy.daily_token_budget,13000000)
   const loop=store.getDocument('learning-loop').value;assert.equal(loop.enabled,true);assert.equal(loop.policy.review_interval_minutes,240);assert.equal(loop.policy.review_max_per_day,3);assert.equal(loop.policy.review_sources_per_batch,3)
