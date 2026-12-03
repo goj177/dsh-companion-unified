@@ -152,8 +152,8 @@ export function parseMessage(segments, raw) {
             textParts.push('[表情包]');
             return;
         }
-        media.push({ kind: 'image', url: data.url || undefined, file: data.file || undefined, subType });
-        textParts.push('[图片]');
+        media.push({ kind: 'image', url: data.url || undefined, file: data.file || undefined, subType, ...(data.quoted === true ? { quoted: true } : {}) });
+        textParts.push(data.quoted === true ? '[引用图片]' : '[图片]');
     };
     const list = segments !== undefined && segments.length > 0 ? segments : parseCqString(raw);
     for (const seg of list) {
