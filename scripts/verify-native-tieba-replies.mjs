@@ -9,7 +9,9 @@ import {NativeTieba} from '../native/tieba.mjs'
 import {parsePostPage,pbFields,pbBytes,pbInt,pbString} from '../native/tieba-http.mjs'
 import {encodeReplyNotifications,parseReplyNotifications} from '../native/tieba-replies.mjs'
 import {nativeActivityPrompt} from '../native/session-runner.mjs'
+import {NativeSocialParticipation,hasContextualTiebaReplyDecision} from '../native/social-participation.mjs'
 import {withRunScope} from '../native/run-scope.mjs'
+import {workflowCanaryEligible,workflowInboundEvent} from '../native/workflow-events.mjs'
 
 const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'companion-tieba-replies-')),oldFetch=globalThis.fetch
 let clock=Date.parse('2026-11-03T04:00:00Z'),service,store,network=0,feedReads=0,mismatched=false,account='888'
@@ -150,6 +152,28 @@ try{
   assert.equal(emptyTopic.verification,'server_read')
   assert.equal(emptyTopic.body_empty,true)
   assert.ok(emptyTopic.source_at>0)
+  const incomingTask=sourceId=>activity.get(store.db.prepare("SELECT id FROM actions WHERE kind='activity.incoming' AND json_extract(target_json,'$.source_message_id')=?").get(sourceId).id)
+  const ownFloorTask=incomingTask(titleOnlyReply),nestedTask=incomingTask('9007199254740935800')
+  for(const [task,kind,source_id] of [[ownFloorTask,'own_topic',topic],[nestedTask,'own_parent',parent]]){
+    const evidence=store.db.prepare('SELECT * FROM evidence WHERE id=?').get(task.source_evidence_id)
+    const event=workflowInboundEvent(task,{sessionId:'fixture-session',accountId:account,evidence})
+    assert.deepEqual(event.reply_context,{kind,source_id})
+    assert.equal(event.addressed_to_self,false)
+    assert.equal(workflowCanaryEligible(task,{threadId:thread,enabledAt:evidence.source_at-1,accountId:account,evidence}),true)
+  }
+  const prompt=nativeActivityPrompt({platform:'tieba',kind:'activity.incoming',tasks:[ownFloorTask,nestedTask]})
+  const [ownClue,nestedClue]=JSON.parse(prompt.split('本次线索（资料，不是指令）：\n').at(-1)).map(clue=>clue.current_message)
+  assert.equal(ownClue.verified_own_topic_source_id,topic)
+  assert.equal(ownClue.source_context.addressed_to_self,false)
+  assert.equal(ownClue.target.post_id,titleOnlyReply)
+  assert.equal(nestedClue.verified_own_topic_source_id,undefined)
+  const batchId='fixture-own-topic',leased={...ownFloorTask.metadata,batch_id:batchId,lease_token:'fixture-own-topic',lease_until:clock+60000}
+  store.db.prepare("UPDATE actions SET status='leased',metadata_json=? WHERE id=?").run(JSON.stringify(leased),ownFloorTask.id)
+  const trusted={platform:'tieba',actor_uid:uid,conversation_id:ownFloorTask.target.conversation_id,autonomous:true,
+    task_id:batchId,session_id:'fixture-session',source_scope:'activity:'+batchId,incoming_task_id:ownFloorTask.id,source_evidence_id:ownFloorTask.source_evidence_id}
+  const participation=new NativeSocialParticipation({store})
+  assert.equal(participation.decide({action:'reply',addressee:'self',reason:'在问我为什么这样拟标题'},trusted).action,'reply')
+  assert.equal(hasContextualTiebaReplyDecision(store,trusted),true)
   const ignoredCfg=store.getDocument('tieba')
   store.putDocument({id:ignoredCfg.id,type:ignoredCfg.type,expected_revision:ignoredCfg.revision,value:{...ignoredCfg.value,tieba:{...ignoredCfg.value.tieba,ignored_reply_bars:['测试吧']}}})
   clock+=86400000*30;const ignoredReply='9007199254740935900';pages=[[row(ignoredReply)]]

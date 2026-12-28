@@ -120,7 +120,30 @@ assert.equal(workflowCanaryEligible(conflictingRecipient,{...canaryOptions,evide
 const unverified=activity('tieba',floor,{source_kind:'topic_comment',addressed_to_self:true,address_kind:'account_self',recipient_verification:'none'})
 assert.equal(workflowCanaryEligible(unverified,{...canaryOptions,evidence:ordinaryProof}),false)
 for(const row of [ordinaryFloor,conflictingRecipient,unverified])
-  assert.equal(workflowCanaryEligible(row,{...allThreadOptions,evidence:ordinaryProof}),false,'all-thread mode still requires a verified self recipient')
+  assert.equal(workflowCanaryEligible(row,{...allThreadOptions,evidence:ordinaryProof}),false,'all-thread mode still requires a verified recipient or own-post context')
+
+const ownRoot='906000000000000008'
+const ownTopicContext={thread_context:{thread_id:thread,topic:{source_id:ownRoot,thread_id:thread,author_uid:account,floor:1,verification:'server_read'}}}
+const ownTopicSource={source_kind:'topic_comment',notification_relation:'own_topic',topic_author_uid:account,recipient_verification:'none'}
+const ownFloor=activity('tieba',floor,ownTopicSource,ownTopicContext)
+const ownFloorEvent=workflowInboundEvent(ownFloor,{...options,evidence:ordinaryProof})
+assert.equal(ownFloorEvent.target.location,'floor')
+assert.deepEqual(ownFloorEvent.reply_context,{kind:'own_topic',source_id:ownRoot})
+assert.equal(ownFloorEvent.addressed_to_self,false)
+assert.equal(ownFloorEvent.reply_to_uid,undefined)
+assert.equal(ownFloorEvent.mentioned_uids,undefined)
+assert.equal(workflowCanaryEligible(ownFloor,{...canaryOptions,evidence:ordinaryProof}),true)
+assert.equal(workflowCanaryEligible(ownFloor,{...allThreadOptions,evidence:ordinaryProof}),true)
+for(const source of [
+  {...ownTopicSource,has_unresolved_text_mentions:true},
+  {...ownTopicSource,reply_to_uid:'333'},
+  {...ownTopicSource,mentioned_uids:['333']},
+  {...ownTopicSource,notification_relation:'none'},
+])assert.equal(workflowCanaryEligible(activity('tieba',floor,source,ownTopicContext),{...canaryOptions,evidence:ordinaryProof}),false)
+for(const invalid of [{author_uid:'333'},{verification:'source_observation'},{source_id:post},{thread_id:secondThread},{floor:2}]){
+  const context={thread_context:{...ownTopicContext.thread_context,topic:{...ownTopicContext.thread_context.topic,...invalid}}}
+  assert.equal(workflowCanaryEligible(activity('tieba',floor,ownTopicSource,context),{...canaryOptions,evidence:ordinaryProof}),false)
+}
 const wrongQuoteKind=activity('tieba',floor,{source_kind:'topic_comment',recipient_verification:'verified_sub_reply_quote',reply_to_uid:account})
 assert.equal(workflowCanaryEligible(wrongQuoteKind,{...canaryOptions,evidence:ordinaryProof}),false)
 const sub='906000000000000002',nested=activity('tieba',{...floor,sub_reply_id:sub,source_message_id:sub},
@@ -134,6 +157,22 @@ assert.equal(nestedEvent.source_message_id,sub)
 assert.equal(nestedEvent.reply_to_uid,account)
 assert.equal(workflowCanaryEligible(nested,{...canaryOptions,evidence:nestedProof}),true)
 assert.equal(workflowInboundEvent({...nested,target:{...nested.target,source_message_id:post}},{...options,evidence:nestedProof}),null)
+
+const ownParentSource={source_kind:'comment_reply',notification_relation:'own_parent',parent_author_uid:account,recipient_verification:'none'}
+const parentAnchor={source_id:post,thread_id:thread,author_uid:account,verification:'server_read',text:'合成父楼正文'}
+const parentContext={quoted_context:{authority:'quoted_public_source',records:[parentAnchor]}}
+const contextualNested=activity('tieba',nested.target,ownParentSource,parentContext)
+const contextualEvent=workflowInboundEvent(contextualNested,{...options,evidence:nestedProof})
+assert.deepEqual(contextualEvent.reply_context,{kind:'own_parent',source_id:post})
+assert.equal(contextualEvent.addressed_to_self,false)
+assert.equal(contextualEvent.mentioned_uids,undefined)
+assert.equal(workflowCanaryEligible(contextualNested,{...canaryOptions,evidence:nestedProof}),true)
+for(const invalid of [{author_uid:'333'},{source_id:sub},{thread_id:secondThread},{parent_post_id:post},{text:''}]){
+  const context={quoted_context:{records:[{...parentAnchor,...invalid}]}}
+  assert.equal(workflowCanaryEligible(activity('tieba',nested.target,ownParentSource,context),{...canaryOptions,evidence:nestedProof}),false)
+}
+const nestedForOther=activity('tieba',nested.target,{...ownParentSource,reply_to_uid:'333'},parentContext)
+assert.equal(workflowCanaryEligible(nestedForOther,{...canaryOptions,evidence:nestedProof}),false)
 
 const bili=activity('bilibili',{object_type:'11',object_id:thread,root_reply_id:post,parent_reply_id:sub,conversation_id:`comment:11:${thread}:${post}`},
   {source_kind:'comment_reply',reply_to_uid:account})

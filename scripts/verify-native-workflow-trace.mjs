@@ -39,7 +39,7 @@ function decide(event,kind,data){return state.putDecision({event_id:event.id,exp
 function joinAction(action,decision){return state.bindChannelAction({action_id:action.id,platform:action.platform,
   request_digest:action.request_digest,decisions:[{event_id:decision.event_id,decision_revision:decision.revision}]})}
 
-function originalTieba(n,{status='completed',kind='reply',sameEvidence=true,admitted=true,sourceVerified=true}={}){
+function originalTieba(n,{status='completed',kind='reply',sameEvidence=true,admitted=true,sourceVerified=true,reply_context}={}){
   const taskId='activity:'+String(n).padStart(64,'0'),batch='incoming-batch',conversation='thread:51:52'
   const target={channel:'comment',thread_id:'51',post_id:'52',sub_reply_id:String(n),reply_uid:'99'}
   const evidence=memory.recordEvidence({platform:'tieba',conversation_id:conversation,actor_uid:'99',direction:'in',
@@ -49,8 +49,8 @@ function originalTieba(n,{status='completed',kind='reply',sameEvidence=true,admi
   store.db.prepare('INSERT INTO actions(id,platform,kind,target_json,body,body_digest,request_digest,status,created_at,updated_at,metadata_json,source_evidence_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(taskId,'tieba','activity.incoming',JSON.stringify(target),privateMarker,digest(privateMarker),digest(taskId),status,now()-1000,now(),JSON.stringify(metadata),evidence)
   const source=event({source:'tieba',source_key:'fixture-tieba-'+n,platform:'tieba',visibility:'public',account_uid:'100',
-    conversation_id:conversation,target,original_task_id:taskId,source_evidence_id:sameEvidence?evidence:'different',
-    addressed_to_self:sourceVerified})
+    conversation_id:conversation,target:{...target,...(reply_context?{location:'sub_reply'}:{})},original_task_id:taskId,
+    source_evidence_id:sameEvidence?evidence:'different',addressed_to_self:sourceVerified,...(reply_context?{reply_context}:{})})
   const decision=decide(source,kind,{task_id:batch,addressee:'self'})
   return {taskId,batch,evidence,target,source,decision}
 }
@@ -62,7 +62,7 @@ try{
   state=new NativeWorkflowStore({file,now})
   const qq=event({source:'qq',source_key:'fixture-qq',platform:'qq',visibility:'conversation',account_uid:'100',conversation_id:'private:99'})
   const qqDecision=decide(qq,'reply',{reason:privateMarker})
-  const qqAction=confirmed('qq','qq.send',{conversation_id:'private:99'},{server_id:'10'})
+  const qqAction=confirmed('qq','qq.send',{conversation_id:'private:99'},{server_id:'10',visible:false})
   joinAction(qqAction,qqDecision)
 
   const target={channel:'comment',thread_id:'51',post_id:'52',sub_reply_id:'53',reply_uid:'99'}
@@ -89,6 +89,16 @@ try{
   const serialized=JSON.stringify(trace())
   for(const secret of [privateMarker,'private:99','server_id','actor_uid','receipt_json','approval_token','source_key'])
     assert.equal(serialized.includes(secret),false,secret)
+
+  for(const [postId,receipt,visibility] of [['55',{server_id:'56',visible:true},'public'],['57',{server_id:'58'},'pending']]){
+    const position={...target,post_id:postId}
+    const original=event({source:'tieba',source_key:'fixture-visibility-'+postId,platform:'tieba',visibility:'public',
+      account_uid:'100',conversation_id:'thread:51:'+postId,target:position})
+    const action=confirmed('tieba','tieba.reply',position,receipt)
+    joinAction(action,decide(original,'reply'))
+    const observed=trace({platform:'tieba'}).items.find(row=>row.id===original.id)
+    assert.deepEqual(observed.deliveries,[{kind:'tieba.reply',status:'confirmed',at:now(),visibility}])
+  }
 
   const original=event({source:'manual',source_key:'fixture-development',platform:'harness',visibility:'owner'})
   const {tool}=state.putDecisionWithTool({event_id:original.id,expected_revision:0,kind:'build_tool'},
@@ -168,6 +178,8 @@ try{
   const active=originalTieba(103,{status:'running'}),quiet=originalTieba(104,{kind:'silence'})
   const wrongEvidence=originalTieba(105,{sameEvidence:false}),legacyOnly=originalTieba(106,{admitted:false})
   const thirdParty=originalTieba(107,{sourceVerified:false}),withDraft=originalTieba(108)
+  const contextOnly=originalTieba(109,{sourceVerified:false,reply_context:{kind:'own_parent',source_id:'52'}})
+  const wrongAnchor=originalTieba(110,{sourceVerified:false,reply_context:{kind:'own_parent',source_id:'51'}})
   const unrelatedReceipt=confirmed('tieba','tieba.reply',missing.target,{server_id:'60',visible:true})
   setPreparation.run(JSON.stringify({round_id:missing.batch,task_id:'different-prepare-task'}),unrelatedReceipt.id)
   const incompletePreparation=outbox.prepare({platform:'tieba',kind:'tieba.reply',target:alreadyUnknown.target,body:privateMarker,
@@ -181,11 +193,11 @@ try{
   joinAction(draft,withDraft.decision)
   const byOriginal=()=>new Map(trace({platform:'tieba'}).items.map(item=>[item.id,item]))
   const traced=byOriginal()
-  for(const result of [missing,alreadyUnknown]){
+  for(const result of [missing,alreadyUnknown,contextOnly]){
     assert.equal(traced.get(result.source.id).reply_draft_missing,true)
     assert.deepEqual(traced.get(result.source.id).deliveries,[])
   }
-  for(const result of [active,quiet,wrongEvidence,legacyOnly,thirdParty,withDraft])
+  for(const result of [active,quiet,wrongEvidence,legacyOnly,thirdParty,withDraft,wrongAnchor])
     assert.equal(traced.get(result.source.id).reply_draft_missing,undefined,result.source.id)
   assert.deepEqual(traced.get(withDraft.source.id).deliveries,[{kind:'tieba.reply',status:'queued',at:now(),visibility:'not_applicable'}])
   assert.equal(store.db.prepare('SELECT status FROM actions WHERE id=?').get(missing.taskId).status,'completed','historical projection does not change the native task')

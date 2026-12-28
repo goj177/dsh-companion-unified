@@ -76,6 +76,8 @@ try{
  timed('350',stranger.entity_id,conversation,'7016','UNBOUND_STRANGER_OBSERVATION',now-160,'public',null)
  assert.equal(publicTiebaPeerContext(store,{actor_uid:'350',self_uid:'100',conversation_id:conversation}).known_before,false)
  const scoped=publicTiebaPeerContext(store,{actor_uid:'300',self_uid:'100',bar:'合成讨论',since_at:now-7000,before_at:now,history_limit:50,max_chars:12000})
+ store.ensureActivityQueryIndexes()
+ assert.deepEqual(publicTiebaPeerContext(store,{actor_uid:'300',self_uid:'100',bar:'合成讨论',since_at:now-7000,before_at:now,history_limit:50,max_chars:12000}),scoped)
  assert.ok(!/CROSSED_|NONVISIBLE_|OTHER_ACCOUNT_|THIRD_PARTY_|UNBOUND_|OTHER_BAR_|TARGET_WITHOUT|CONFLICTING_ACCOUNT_|WRONG_THREAD_/.test(JSON.stringify(scoped)))
  assert.ok(scoped.recent_public_dialogue.some(row=>row.text==='先前在当前串说的话。'))
  assert.equal(scoped.seen_in_other_threads,false,'a search without a current thread has no cross-thread label')
@@ -112,7 +114,7 @@ try{
  assert.equal(quote.author_uid,'100')
  assert.equal(decodeTiebaPublicText(packetFor(answer,{corrupt:true})),null)
  assert.equal(decodeTiebaPublicText(Buffer.from(answer).toString('base64')),null)
- assert.equal(decodeTiebaPublicText('回复 大肥鱼 :'+encryptedReply),answer)
+ assert.equal(decodeTiebaPublicText('回复 助手 :'+encryptedReply),answer)
  assert.match(decodeTiebaPublicText(packetFor('密码是：synthetic-password')),/\[已隐藏\]/)
  const topic=outbox.prepare({platform:'tieba',kind:'tieba.post',target:{bar:'合成讨论',title:'测试主题'},body:encryptedTopic,approval:'authorized',idempotency_key:'encoded-topic'})
  const topicLease=outbox.lease(topic.action.id,{authorization:topic.authorization,expected_digest:topic.action.request_digest})
@@ -186,9 +188,9 @@ try{
   followup({post_id:'899',id:'2007'}),
   followup({actor:d,uid:'301',id:'2008'}),
   followup({reply_to_uid:'301',id:'2009'}),
-  followup({body:'回复 大肥鱼 :[贴吧表情]',id:'2010'}),
-  followup({body:'回复 大肥鱼 :🐟',id:'2011'}),
-  followup({body:'回复 大肥鱼 :嗯嗯。',id:'2012'}),
+  followup({body:'回复 助手 :[贴吧表情]',id:'2010'}),
+  followup({body:'回复 助手 :⭐',id:'2011'}),
+  followup({body:'回复 助手 :嗯嗯。',id:'2012'}),
   followup({quote:{source_id:'5511',author_uid:'301',text:'另一个人的原话',verification:'server_read'},id:'2013'}),
   followup({quote:{source_id:laterOwnReply,author_uid:'100',text:'后面的原话',verification:'server_read'},id:'2014'}),
   followup({recipient_verification:'structured_mention_uid',id:'2015'}),
@@ -241,7 +243,7 @@ try{
    metadata:{public_context:JSON.stringify({source_context:{platform:'tieba',visibility:'public'},...extras})},
  }]})}]})
  const older=incomingMessage('previous','500','301')
- const receipt={role:'user',source:{kind:'plugin:companion-platform-window',public_activity:true},content:[{type:'text',text:'12/01 15:25 · 大肥鱼吧 · 已发送\n原回帖正文\nhttps://tieba.baidu.com/p/500?pid=400'}]}
+ const receipt={role:'user',source:{kind:'plugin:companion-platform-window',public_activity:true},content:[{type:'text',text:'12/01 15:25 · 示例吧 · 已发送\n原回帖正文\nhttps://tieba.baidu.com/p/500?pid=400'}]}
  const threadHistory=[{thread_id:'500',source_id:'301',text:'原来信'},{thread_id:'500',source_id:'400',text:'原回帖正文'},{thread_id:'501',source_id:'301',text:'同编号不同帖'},{thread_id:'500',source_id:'405',text:'压缩后缺少的互动'}]
  const currentMessage=incomingMessage('current','500','450',{peer_context:{uid:'200',recent_public_dialogue:threadHistory},
    mentioned_people:[{uid:'300',recent_public_dialogue:[threadHistory[0]]}],nearby_context:{records:[threadHistory[0]]}})

@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {NativeStore} from '../native/store.mjs'
 import {initNativeDefaults} from '../native/defaults.mjs'
-import {NativeChannelModules,nativeModuleEnabled} from '../native/channel-modules.mjs'
+import {NativeChannelModules,nativeModuleEnabled,nativeModuleInstalled} from '../native/channel-modules.mjs'
 import {NativeQQ} from '../native/qq.mjs'
 import {NativeMemoryRuntime} from '../native/memory-runtime.mjs'
 import {NativeTieba} from '../native/tieba.mjs'
@@ -70,50 +70,57 @@ try{
   await assert.rejects(bili.pollInbox({force:true}),/尚未安装/)
   assert.deepEqual(calls,[])
 
-  for(const id of ['qq','tieba','bilibili'])change(id,'install')
+  for(const id of ['qq','tieba','bilibili']){
+    change(id,'install')
+    assert.equal(nativeModuleInstalled(store,id),true)
+    assert.equal(nativeModuleEnabled(store,id),true)
+    assert.equal(store.getDocument(id).value.enabled,true)
+  }
   const configuredQQ=await qq.login({operation:'start'})
   assert.equal(configuredQQ.status,'waiting')
-  assert.equal(store.getDocument('qq').value.enabled,false)
-  assert.equal((await qq.start()).connected,false)
+  assert.equal((await qq.start()).connected,true)
   assert.equal((await tieba.login({operation:'import_cookie',cookie_header:'BDUSS=fixture'},owner)).status,'confirmed')
   const configuredBili=await bili.login({operation:'start'})
   clock+=2_100
   assert.equal((await bili.login({operation:'poll',login_id:configuredBili.login_id})).status,'confirmed')
-  for(const id of ['qq','tieba','bilibili'])assert.equal(nativeModuleEnabled(store,id),false)
-  await assert.rejects(bili.feed({mode:'popular'}),/当前关闭/)
-  await assert.rejects(tieba.directContacts({},owner),/当前关闭/)
-  assert.deepEqual(calls,['tieba:/dc/common/tbs','tieba:/mo/q/newmoindex','bilibili:/x/passport-login/web/qrcode/generate',
-    'bilibili:/x/passport-login/web/qrcode/poll','bilibili:/x/web-interface/nav'])
-
-  for(const id of ['qq','tieba','bilibili'])change(id,'enable')
-  assert.equal((await qq.start()).connected,true)
   assert.equal((await tieba.whoami()).authenticated,true)
   assert.deepEqual((await bili.feed({mode:'popular'})).items,[])
   const pausedCalls=calls.length
   let release
   bili.httpQueue=new Promise(resolve=>{release=resolve})
   const waitingRead=bili.feed({mode:'popular'})
-  const rejectedRead=assert.rejects(waitingRead,/当前关闭/)
+  const rejectedRead=assert.rejects(waitingRead,/尚未安装/)
   try{
     await new Promise(resolve=>setImmediate(resolve))
-    for(const id of ['qq','tieba','bilibili'])change(id,'disable')
+    for(const id of ['qq','tieba','bilibili'])change(id,'uninstall')
   }finally{release()}
   await rejectedRead
   assert.deepEqual(await qq.receive(packet()),{accepted:false,reason:'channel_disabled'})
   await qq.flush()
-  await assert.rejects(tieba.directContacts({},owner),/当前关闭/)
-  await assert.rejects(bili.startLive(),/当前关闭/)
-  assert.equal(calls.length,pausedCalls)
-
-  for(const id of ['qq','tieba','bilibili'])change(id,'uninstall')
+  await assert.rejects(tieba.directContacts({},owner),/尚未安装/)
+  await assert.rejects(bili.startLive(),/尚未安装/)
   await assert.rejects(qq.login({operation:'start'}),/尚未安装/)
   await assert.rejects(tieba.resume({official_check_completed:true},owner),/尚未安装/)
   await assert.rejects(bili.login({operation:'poll',login_id:configuredBili.login_id}),/尚未安装/)
   assert.equal(calls.length,pausedCalls)
-  assert.ok(store.getDocument('tieba').value.credential_ref)
-  assert.ok(store.getDocument('bilibili').value.credential_ref)
-  assert.ok(store.getDocument('qq').value.qq.transport.credential_ref)
-  console.log('PASS channel module network gates: removed/paused providers stay offline, explicit installed account setup stays paused, suspended HTTP queue does not start, and credentials survive removal')
+  for(const id of ['qq','tieba','bilibili']){
+    assert.equal(nativeModuleInstalled(store,id),false)
+    assert.equal(nativeModuleEnabled(store,id),false)
+    assert.equal(store.getDocument(id).value.enabled,false)
+  }
+  const refs={
+    tieba:store.getDocument('tieba').value.credential_ref,
+    bilibili:store.getDocument('bilibili').value.credential_ref,
+    qq:store.getDocument('qq').value.qq.transport.credential_ref,
+  }
+  assert.deepEqual(Object.values(refs).map(ref=>saved.has(ref)),[true,true,true])
+  await qq.stop()
+  for(const id of ['qq','tieba','bilibili'])change(id,'install')
+  assert.equal((await qq.start()).connected,true)
+  assert.equal((await tieba.whoami()).authenticated,true)
+  assert.deepEqual((await bili.feed({mode:'popular'})).items,[])
+  assert.ok(calls.slice(pausedCalls).every(call=>!call.includes('qrcode')),'reinstallation reuses saved authentication')
+  console.log('PASS channel module network gates: install immediately enables, uninstall cancels waiting work, login and transport stay offline until installed, reinstalls reuse credentials')
 }finally{
   await qq.stop()
   tieba.close()

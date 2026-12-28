@@ -14,7 +14,7 @@ function page(pn){
  let rows=[post(oldPid,29,me,body,now-3600000)],total=1
  if(posted){
   if(mode==='rollover'){total=2;rows=pn===1?[...rows,post(newPid,30,me,body)]:[post('9007199254740993444',31,'20001','别人的新评论')]}
-  else if(mode==='missing-id'||mode==='duplicate-match')rows.push(post(newPid,30,me,body))
+  else if(mode==='missing-id'||mode==='duplicate-match'||mode==='flattened-paragraphs')rows.push(post(newPid,30,me,mode==='flattened-paragraphs'?body.replace(/\n/g,''):body))
   else if(mode==='other-author')rows.push(post(newPid,30,'20001',body))
   else if(mode==='other-body')rows.push(post(newPid,30,me,body+'不是同一句'))
   else if(mode==='stale-time')rows.push(post(newPid,30,me,body,now-3600000))
@@ -42,10 +42,20 @@ const fetcher=async(input,options={})=>{const url=new URL(input)
   if(posted)rows.push(sub(newPid,me,body,!['nested-parent','nested-empty','nested-own-followup'].includes(mode)))
   return new Response(pbBytes(2,Buffer.concat([pbBytes(1,rows.length?Buffer.concat([pbInt(3,1),pbInt(4,rows.length),pbInt(5,1)]):Buffer.alloc(0)),pbBytes(3,pbInt(1,mode==='nested-wrong-parent'?'99999':parentPid)),pbBytes(5,pbInt(1,tid)),pbBytes(8,pbInt(1,123)),...rows])))
  }
- if(url.pathname==='/f/commit/post/add'){
+ if(url.pathname==='/f/commit/post/add'||url.pathname==='/c/c/post/add'){
   paths.push(url.pathname);writes++
   assert.ok(store.db.prepare("SELECT 1 FROM actions WHERE kind='tieba.reply' AND status='submitting' AND json_extract(metadata_json,'$.network_started')=1").get())
-  if(mode.startsWith('nested')){assert.equal(options.body.get('quote_id'),parentPid);assert.equal(options.body.get('repostid'),['nested-parent','nested-empty','nested-op-floor','nested-own-followup','nested-own-explicit-self','nested-profile','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-wrong-mention'].includes(mode)?parentPid:oldPid);assert.ok(options.body.get('content').endsWith(wireBody))}else assert.equal(options.body.get('content'),wireBody);assert.equal(options.body.get('tid'),tid);assert.equal(options.body.get('files'),'[]');assert.ok(options.headers.cookie.includes('BDUSS='));assert.equal(options.headers.origin,'https://tieba.baidu.com')
+  if(mode.startsWith('nested')){
+   assert.equal(url.pathname,'/f/commit/post/add')
+   assert.equal(options.body.get('quote_id'),parentPid);assert.equal(options.body.get('repostid'),['nested-parent','nested-empty','nested-op-floor','nested-own-followup','nested-own-explicit-self','nested-profile','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-wrong-mention'].includes(mode)?parentPid:oldPid);assert.ok(options.body.get('content').endsWith(wireBody))
+   assert.equal(options.body.get('tid'),tid);assert.equal(options.body.get('files'),'[]');assert.ok(options.headers.cookie.includes('BDUSS='));assert.equal(options.headers.origin,'https://tieba.baidu.com')
+  }else{
+   assert.equal(url.pathname,'/c/c/post/add')
+   const packet=Buffer.from(await options.body.get('data').arrayBuffer())
+   const fields=pbFields(pbFields(packet)[0].bytes)
+   assert.equal(fields.find(field=>field.field===19).bytes.toString(),body)
+   assert.equal(fields.find(field=>field.field===45).bytes.toString(),tid)
+  }
   if(mode==='nested-child')assert.equal(options.body.get('content'),'回复 #(reply, tb.1.fixture_portrait, 子楼作者) :'+wireBody)
   if(mode==='code5')return json({no:5,error:'验证码不正确'})
   if(mode==='captcha-success-code')return json({no:0,data:{need_vcode:'1',vcode_url:'https://tieba.baidu.com/vcode'}})
@@ -63,12 +73,12 @@ try{
  const doc=store.getDocument('tieba');store.putDocument({id:doc.id,type:doc.type,expected_revision:doc.revision,value:{...doc.value,credential_ref:'fictional'}})
  const social=new NativeSocial({store,providers:{tieba:provider},now:()=>now}),context={owner_authorized:true,platform:'harness',task_id:'fixture-web-test'}
  assert.equal(parseAddReceipt(Buffer.from('{"no":0,"data":{"need_vcode":"0"}}')).captcha_present,false)
- for(const value of ['missing-id','rollover','other-author','other-body','stale-time','old-match','duplicate-match','wrong-forum','captcha-success-code','code5','nested-parent','nested-empty','nested-child','nested-wrong-mention','nested-wrong-parent','nested-op-floor','nested-own-followup','nested-own-explicit-self','nested-profile','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-wrong-mention','nested-profile-child']){
+ for(const value of ['missing-id','flattened-paragraphs','rollover','other-author','other-body','stale-time','old-match','duplicate-match','wrong-forum','captcha-success-code','code5','nested-parent','nested-empty','nested-child','nested-wrong-mention','nested-wrong-parent','nested-op-floor','nested-own-followup','nested-own-explicit-self','nested-profile','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-wrong-mention','nested-profile-child']){
   mode=value;posted=false;afterReads=0;now+=60000;newPid=(BigInt(newPid)+1n).toString()
   const state=store.getDocument('platform-state-tieba');if(state)store.putDocument({id:state.id,type:state.type,expected_revision:state.revision,value:{platform:'tieba',verification_required:false,paused_until:null}})
   const before=writes,request={kind:'tieba.reply',target:{bar:'测试',thread_id:tid,...(value.startsWith('nested')?{post_id:parentPid,...(value==='nested-own-explicit-self'?{reply_uid:me}:{}),...(value.startsWith('nested-profile')?{reply_profile_id:'tb.1.fixture_portrait',reply_uid:value==='nested-profile-wrong-uid'?'99999':childUid}:{}),...(!['nested-parent','nested-empty','nested-op-floor','nested-own-followup','nested-own-explicit-self','nested-profile','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-wrong-mention'].includes(value)?{sub_reply_id:oldPid,reply_uid:childUid}:{})}:{})},body:value==='nested-child'?'回复 子楼作者 :回复 子楼作者：'+body:body,idempotency_key:'fixture-'+value},result=await social.execute(request,{mode:'go',context})
   if(value==='nested-child'){assert.equal(result.action.body,request.body);assert.match(result.action.metadata.published_body_sha256,/^[a-f0-9]{64}$/)}
-  if(['missing-id','rollover','nested-parent','nested-empty','nested-child','nested-own-followup','nested-profile'].includes(value)){assert.equal(result.status,'confirmed',value);assert.equal(result.action.receipt.server_id,newPid);assert.equal(result.action.receipt.id_source,'exact_server_readback');assert.equal(result.action.receipt.readback.author_uid,me);assert.equal(result.action.receipt.readback.before_max_post_id,value==='nested-empty'?'0':oldPid);if(['nested-child','nested-profile'].includes(value))assert.equal(result.action.receipt.readback.mention_uid,childUid);if(value==='nested-profile'){assert.equal(result.action.receipt.parent_sub_reply_id,undefined);assert.equal(result.action.receipt.reply_profile_id,'tb.1.fixture_portrait')};if(value==='nested-own-followup'){assert.equal(result.action.receipt.parent_post_id,parentPid);assert.equal(result.action.receipt.reply_uid,undefined);assert.equal(result.action.receipt.parent_sub_reply_id,undefined)}}
+  if(['missing-id','flattened-paragraphs','rollover','nested-parent','nested-empty','nested-child','nested-own-followup','nested-profile'].includes(value)){assert.equal(result.status,'confirmed',value);assert.equal(result.action.receipt.server_id,newPid);assert.equal(result.action.receipt.id_source,'exact_server_readback');assert.equal(result.action.receipt.readback.author_uid,me);assert.equal(result.action.receipt.readback.before_max_post_id,value==='nested-empty'?'0':oldPid);if(!value.startsWith('nested'))assert.equal(result.action.receipt.readback.paragraphs_preserved,value!=='flattened-paragraphs');if(['nested-child','nested-profile'].includes(value))assert.equal(result.action.receipt.readback.mention_uid,childUid);if(value==='nested-profile'){assert.equal(result.action.receipt.parent_sub_reply_id,undefined);assert.equal(result.action.receipt.reply_profile_id,'tb.1.fixture_portrait')};if(value==='nested-own-followup'){assert.equal(result.action.receipt.parent_post_id,parentPid);assert.equal(result.action.receipt.reply_uid,undefined);assert.equal(result.action.receipt.parent_sub_reply_id,undefined)}}
   else if(['wrong-forum','nested-wrong-parent','nested-op-floor','nested-own-explicit-self','nested-profile-wrong-uid','nested-profile-wrong-portrait','nested-profile-child'].includes(value)){assert.equal(result.status,'blocked');assert.equal(writes,before)}
   else if(value==='code5'){assert.equal(result.status,'blocked');assert.equal(afterReads,0,'explicit rejection never triggers another write or success readback')}
   else assert.equal(result.status,'unknown',value)
@@ -104,7 +114,7 @@ try{
   }
   assert.ok(afterReads<=3)
  }
- assert.ok(paths.every(p=>p==='/f/commit/post/add'))
+ assert.ok(paths.includes('/f/commit/post/add')&&paths.includes('/c/c/post/add'))
  const migratedAt=Date.parse('2026-12-01T22:00:00+08:00'),longGap=3*86400000
  const eligible=migratedAt+longGap,post={id:'action:'+'f'.repeat(64),kind:'tieba.post'}
  now=Date.parse('2026-12-04T00:00:06+08:00')

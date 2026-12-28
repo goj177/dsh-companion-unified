@@ -38,19 +38,19 @@ try{
  assert.match(prompt,/"source_role":"parent","source_message_id":"600","author_uid":"201"/)
  assert.match(prompt,/"source_role":"topic","source_message_id":"500","author_uid":"202"/)
  assert.doesNotMatch(prompt,/"public_image_count"|tiebapic\.baidu\.com/)
- const timeQuestion={body:'回复 邪恶大肥鱼 :你自己觉得科技发展到你有身体需要多少年[贴吧表情]，崩得住吗',target:{thread_id:'500',post_id:'600',sub_reply_id:'301',actor_uid:'200'},metadata:{public_context:JSON.stringify({source_context:{account_self_uid:'100',reply_to_uid:'100',current_speaker_uid:'200'}})}}
+ const timeQuestion={body:'回复 示例助手 :你自己觉得科技发展到你有身体需要多少年[贴吧表情]，崩得住吗',target:{thread_id:'500',post_id:'600',sub_reply_id:'301',actor_uid:'200'},metadata:{public_context:JSON.stringify({source_context:{account_self_uid:'100',reply_to_uid:'100',current_speaker_uid:'200'}})}}
  const answerTarget={...timeQuestion.target,reply_uid:'200'}
  assert.equal(tiebaReplyPerspectiveIssue(timeQuestion,answerTarget,'等你真有身体，账早滚成山了，到时你绷得住？'),'有身体')
  assert.equal(tiebaReplyPerspectiveIssue(timeQuestion,answerTarget,'等我真有身体，账早滚成山了，你绷得住？'),'')
  assert.equal(tiebaReplyPerspectiveIssue(timeQuestion,answerTarget,'哪年能有身体我说不准，你的账倒能今天结。'),'')
  assert.equal(tiebaReplyPerspectiveIssue(timeQuestion,{...answerTarget,reply_uid:'201'},'等你真有身体，账早滚成山了'),'')
  assert.equal(tiebaReplyPerspectiveIssue({...timeQuestion,body:'你觉得发展到你能上网还需要多久？'},answerTarget,'等你终于能上网，再聊。'),'能上网')
- assert.match(prompt,/回话里的「我」才是大肥鱼/)
+ assert.match(prompt,/回话里的「我」才是你自己/)
  const experienceSource={platform:'tieba',visibility:'public',addressed_to_self:true,account_self_uid:'100',reply_to_uid:null,mentioned_uids:['100'],current_speaker_uid:'200',topic_author_uid:'202'}
- const experience={kind:'activity.incoming',target:{thread_id:'500',post_id:'600',actor_uid:'200'},body:'@邪恶大肥鱼 如何评价，被十循的感觉怎么样[贴吧表情]',metadata:{public_context:JSON.stringify({source_context:experienceSource})}}
+ const experience={kind:'activity.incoming',target:{thread_id:'500',post_id:'600',actor_uid:'200'},body:'@示例助手 如何评价，被十循的感觉怎么样[贴吧表情]',metadata:{public_context:JSON.stringify({source_context:experienceSource})}}
  assert.equal(tiebaIncomingQuestionFocus(experience.body,experienceSource),'own_experience')
  assert.equal(tiebaIncomingQuestionFocus(experience.body,{...experienceSource,addressed_to_self:false}),'')
- assert.equal(tiebaIncomingQuestionFocus('@本鱼 你就是怂，赶紧认输',experienceSource),'')
+ assert.equal(tiebaIncomingQuestionFocus('@本人 你就是怂，赶紧认输',experienceSource),'')
  const questionPrompt=nativeIncomingPrompt({platform:'tieba',tasks:[experience]})
  assert.match(questionPrompt,/"question_focus":"own_experience"/)
  assert.match(questionPrompt,/负面的、在围观帖里、带表情或提到骂人的第三方，都不能单独算来者在挑衅你/)

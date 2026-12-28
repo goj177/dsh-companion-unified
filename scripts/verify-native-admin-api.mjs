@@ -53,7 +53,7 @@ try{
   assert.equal(unfollow.status,200)
   assert.equal(unfollow.body.effective.effective_profile_id,'persona-qq')
   assert.deepEqual(profiles.ownProfile('tieba'),originalTieba)
-  assert.equal((await request(api,'/profiles/qq/follow-main',{method:'POST',remote:'192.168.2.5',body:{follow_main:true}})).status,403)
+  assert.equal((await request(api,'/profiles/qq/follow-main',{method:'POST',remote:'192.0.2.5',body:{follow_main:true}})).status,403)
   const covered=await request(api,'/rounds',{method:'POST',body:{platform:'tieba',read_per_round:20,reply_per_round:10}});assert.equal(covered.status,200);assert.deepEqual(seenOptions,{trigger:'manual',read_per_round:20,reply_per_round:10});calls=0;
   const targeted=await request(api,'/rounds',{method:'POST',body:{platform:'tieba',bar:'群星'}});assert.equal(targeted.status,200);assert.deepEqual(seenOptions,{trigger:'manual',bar:'群星'});calls=0
   store.putDocument({id:'tieba',type:'platform_settings',value:{platform:'tieba',enabled:true,tieba:{bars:['群星','做饭'],permissions:{new_thread:true}}}})
@@ -84,6 +84,36 @@ try{
   const summaryTask={id:'compact-task',status:'completed',updated_at:at,reason:'本轮来信均已提交回复或明确跳过，停止追加模型确认'}
   const summaryStatus={tasks:[summaryTask],blocks:[],budget:{wakes:1,tokens:200},total_tasks:12}
   const summaryApi=createNativeAdminApi({store,profiles,activity:{status:()=>summaryStatus}})
+  let statusReads=0
+  const isolated=createNativeAdminApi({store,profiles,platforms:{tieba:{status(){statusReads++;throw Error('offline')}}},
+    activity:{status(){statusReads++;return summaryStatus}},workflow_tools(){statusReads++;return []}})
+  const shell=await request(isolated,'/snapshot?compact=1&view=shell')
+  assert.equal(shell.status,200);assert.equal(shell.body.deferred,true);assert.equal(statusReads,0)
+  assert.equal((await request(isolated,'/profiles')).body.profiles.main.own.revision,shell.body.profiles.main.own.revision)
+  assert.equal((await request(isolated,'/panel-part?name=workflow')).status,200);assert.equal(statusReads,1)
+  const localSummary={budget:{known_tokens:25,autonomous_wakes:2},concurrency:{platforms:{}}}
+  let fullActivity=0,slowReads=0,overviewReads=0,finishStatus
+  const fastHome=createNativeAdminApi({store,profiles,activity:{overview(){overviewReads++;return localSummary},status(){fullActivity++;return summaryStatus}},
+    platforms:{qq:{status:()=>({status:'connected',authenticated:true,account:{uid:'private-detail',name:'测试账号'}})},tieba:{status(){slowReads++;return new Promise(resolve=>{finishStatus=resolve})}}}})
+  const homes=await Promise.all([request(fastHome,'/snapshot?compact=1&view=home'),request(fastHome,'/panel-part?name=overview')])
+  assert.equal(homes[0].status,200);assert.equal(homes[0].body.home_summary.platforms.tieba.status,'pending')
+  assert.deepEqual(homes[0].body.home_summary.budget,localSummary.budget)
+  assert.deepEqual(homes[1].body.overview.platforms.qq,{status:'connected'})
+  assert.deepEqual(homes[0].body.overview.platforms.qq,{status:'connected',authenticated:true,account:{name:'测试账号'}})
+  assert.ok(!Object.hasOwn(homes[0].body.overview.platforms,'tieba'),'未返回的账号状态交由平台页继续读取')
+  assert.ok(!JSON.stringify(homes).includes('private-detail'))
+  assert.equal(fullActivity,0);assert.equal(slowReads,1);assert.equal(overviewReads,2)
+  assert.ok(!Object.hasOwn(homes[0].body.home_summary,'tasks'))
+  const details=request(fastHome,'/panel-part?name=tieba')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(slowReads,1,'打开平台复用首页仍在读取的账号状态')
+  finishStatus({status:'ready',account:{name:'已绑定'}})
+  assert.equal((await details).body.state.account.name,'已绑定')
+  const nextDetails=request(fastHome,'/panel-part?name=tieba')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(slowReads,2,'再次进入平台重新读取账号状态')
+  finishStatus({status:'paused'})
+  assert.equal((await nextDetails).body.state.status,'paused')
   const compact=await request(summaryApi,'/snapshot?compact=1')
   assert.equal(compact.status,200)
   assert.equal(compact.body.activity_details,false)
@@ -187,7 +217,7 @@ try{
   assert.equal(moduleById(snapshot,'bilibili').status,'enabled')
   const modulesApi=createNativeAdminApi({store,workflow_module_status:()=> 'enabled'})
   const moduleChangesBefore=store.db.prepare('SELECT total_changes() n').get().n
-  assert.equal((await request(modulesApi,'/snapshot',{remote:'192.168.2.5'})).status,403)
+  assert.equal((await request(modulesApi,'/snapshot',{remote:'192.0.2.5'})).status,403)
   const moduleSnapshots=await Promise.all([request(modulesApi,'/snapshot'),request(modulesApi,'/snapshot')])
   const moderation=moduleById(moduleSnapshots[0],'tieba_moderation')
   assert.equal(moderation.kind,'managed')
@@ -240,7 +270,7 @@ try{
   const slowPlatform=createNativeAdminApi({store,activity,profiles,platforms:{bilibili:{status:()=>new Promise(()=>{})},tieba:{status:()=>({status:'ready',authenticated:true})}}})
   const partial=await request(slowPlatform,'/snapshot');assert.equal(partial.status,200);assert.ok(partial.body.documents.settings);assert.equal(partial.body.overview.platforms.tieba.status,'ready');assert.equal(partial.body.overview.platforms.bilibili.status,'error')
   assert.equal(snapshot.body.capabilities.rounds.bilibili,true)
-  for(const options of [{remote:'192.168.2.5'},{headers:{origin:'https://attacker.invalid'}},{headers:{host:'attacker.invalid'}},{headers:{'sec-fetch-site':'cross-site'}}]){
+  for(const options of [{remote:'192.0.2.5'},{headers:{origin:'https://attacker.invalid'}},{headers:{host:'attacker.invalid'}},{headers:{'sec-fetch-site':'cross-site'}}]){
     assert.equal((await request(api,'/snapshot',options)).status,403);assert.equal((await request(api,'/activity',options)).status,403)
   }
   assert.equal(nativeAdminRequestAllowed({headers:{host:'127.0.0.1:9876',origin:'dsh-app://app'},socket:{remoteAddress:'127.0.0.1'}}),false)
@@ -334,7 +364,7 @@ try{
   const detailedApi=createNativeAdminApi({store,people_detail:peopleDetail,people_source:safePersonSource,people_summarize:summarizePeople})
   assert.equal((await request(detailedApi,'/snapshot')).body.capabilities.people_detail,true)
   const detail=await request(detailedApi,'/people/detail?entity_id=fixture-person&event_limit=3');assert.equal(detail.status,200);assert.equal(detail.body.found,true);assert.equal(detail.body.read_only,true)
-  assert.equal((await request(detailedApi,'/people/detail?entity_id=fixture-person',{remote:'10.0.0.1'})).status,403)
+  assert.equal((await request(detailedApi,'/people/detail?entity_id=fixture-person',{remote:'192.0.2.1'})).status,403)
   assert.equal((await request(detailedApi,'/people/detail?entity_id=fixture-person&owner_authorized=true')).status,400)
   assert.equal((await request(detailedApi,'/people/detail?entity_id=fixture-person&event_limit=100')).status,400)
   assert.equal((await request(detailedApi,'/people/detail?entity_id=fixture-person&event_limit=NaN')).status,400)
@@ -343,12 +373,12 @@ try{
   const sum=await request(detailedApi,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person',force:false}});assert.equal(sum.body.status,'queued');assert.equal((await request(detailedApi,'/snapshot')).body.capabilities.people_summary,true)
   assert.equal((await request(detailedApi,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person',force:'true'}})).status,400)
   assert.equal((await request(detailedApi,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person',impression:'不能手填'}})).status,400)
-  assert.equal((await request(detailedApi,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person'},remote:'10.0.0.1'})).status,403)
+  assert.equal((await request(detailedApi,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person'},remote:'192.0.2.1'})).status,403)
   const summaryDisabled=createNativeAdminApi({store,people_summarize:summarizePeople,people_summary_enabled:()=>false});assert.equal((await request(summaryDisabled,'/snapshot')).body.capabilities.people_summary,false);assert.equal((await request(summaryDisabled,'/people/summarize',{method:'POST',body:{entity_id:'fixture-person'}})).status,503);assert.equal(summaryRequests,1)
   const personSource=await request(detailedApi,'/people/source?entity_id=fixture-person&kind=journal&id=fixture-journal&offset=0&max_chars=1200');assert.equal(personSource.status,200);assert.equal(personSource.body.redacted,true)
   assert.equal((await request(detailedApi,'/people/source?entity_id=fixture-person&kind=file&id=fixture-journal')).status,400)
   assert.equal((await request(detailedApi,'/people/source?entity_id=fixture-person&kind=journal&id=fixture-journal&max_chars=10000')).status,400)
-  assert.equal((await request(detailedApi,'/people/source?entity_id=fixture-person&kind=journal&id=fixture-journal',{remote:'10.0.0.1'})).status,403)
+  assert.equal((await request(detailedApi,'/people/source?entity_id=fixture-person&kind=journal&id=fixture-journal',{remote:'192.0.2.1'})).status,403)
   assert.equal((await request(api,'/people')).status,503)
   assert.equal((await request(api,'/portability/export',{method:'POST',body:{include_credentials:false}})).status,503)
   assert.equal((await request(api,'/unknown')).status,404)

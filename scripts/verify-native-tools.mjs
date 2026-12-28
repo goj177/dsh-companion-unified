@@ -80,6 +80,9 @@ try{
   await run('companion_read',{operation:'feed'});assert.equal(last().platform,'bilibili');assert.equal(last().context.platform,'harness','persona stage never replaces the actual private source origin')
   await assert.rejects(run('companion_read',{operation:'feed',args:{default_platform:'qq'}}),/不能提供/)
 
+  const mention={conversation_id:'group:10001',segments:[{type:'at',user_id:'20001'},{type:'text',text:' 你好'}]}
+  await run('companion_action',{kind:'qq.send',target:mention,body:'你好',mode:'dry'})
+  assert.deepEqual(last().input.target,mention)
   const action={kind:'tieba.reply',target:{thread_id:'large-thread',post_id:'floor-3',sub_reply_id:'reply-9'},body:'原文\0有1.25、-3和“引用”。'}
   await run('companion_action',{...action,mode:'dry'});const dry=last()
   authority={...owner,idempotency_key:'sdk-call:next'}

@@ -44,9 +44,8 @@ async function verifyIntakeMode(mode,scope){
     await controller.create({session_id:sessionId,workspace_id:core.workspace_ids.main,platform:'tieba',purpose:'workflow-intake-fixture'})
     const agent=controller.get(sessionId)
 
-    async function incoming(message,{threadId=thread,sender=actor,sourceAt=at,topic=false,floor=false,trigger='incoming',recipient='self'}={}){
-      const topLevel=topic||floor,post=topLevel?message:'456',conversation=`thread:${threadId}:${post}`
-      const body=`${privateBody} ${message}`
+    async function incoming(message,{threadId=thread,sender=actor,sourceAt=at,topic=false,floor=false,trigger='incoming',recipient='self',ownContext,body=`${privateBody} ${message}`}={}){
+      const topLevel=topic||floor||ownContext==='own_topic',post=topLevel?message:'456',conversation=`thread:${threadId}:${post}`
       const evidence=await memory.ingestHumanMessage({platform:'tieba',conversation_id:conversation,actor_uid:sender,
         display_name:'合成来者',text:body,source_message_id:'reply:'+message,source_at:sourceAt,visibility:'public'})
       const coordinates={bar:'合成吧',thread_id:threadId,post_id:post,reply_uid:sender,...(topLevel?{}:{sub_reply_id:message})}
@@ -56,10 +55,18 @@ async function verifyIntakeMode(mode,scope){
         other:{addressed_to_self:false,address_kind:'third_party',recipient_verification:'explicit_reply_uid',reply_to_uid:'333'},
         unclear:{addressed_to_self:false,address_kind:'unclear',recipient_verification:'none'},
       }
+      const originalContext=ownContext==='own_topic'?{notification_relation:'own_topic',topic_author_uid:account}:
+        ownContext==='own_parent'?{notification_relation:'own_parent',parent_author_uid:account}:{}
+      const resolved=ownContext&&recipient==='self'?{addressed_to_self:false,address_kind:'unknown',recipient_verification:'none',
+        mentioned_self:false,mentioned_uids:[],has_unresolved_text_mentions:false}:recipientEvidence[recipient]
       const source_context={platform:'tieba',current_speaker_uid:sender,account_self_uid:account,visibility:'public',
-        source_kind:topLevel?'topic_comment':'comment_reply',...recipientEvidence[recipient]}
+        source_kind:topLevel?'topic_comment':'comment_reply',...resolved,...originalContext}
+      const ownTopic=ownContext==='own_topic'?{thread_context:{thread_id:threadId,topic:{thread_id:threadId,source_id:'299',
+        author_uid:account,floor:1,verification:'server_read'}}}:{}
+      const ownParent=ownContext==='own_parent'?{quoted_context:{records:[{thread_id:threadId,source_id:post,author_uid:account,
+        text:'合成的本人父楼',verification:'server_read'}]}}:{}
       const public_context=JSON.stringify({source_context,...(topic?{thread_context:{thread_id:threadId,topic:{thread_id:threadId,source_id:message,
-        author_uid:sender,floor:1,verification:'server_read'}}}:{})})
+        author_uid:sender,floor:1,verification:'server_read'}}}:{}),...ownTopic,...ownParent})
       const target={...coordinates,actor_uid:sender,conversation_id:conversation,channel:'comment',source_message_id:message}
       const {task}=activity.enqueueIncoming({platform:'tieba',kind:'incoming',trigger,human:true,heavy:false,
         idempotency_key:'fixture:'+message,target,body,source_evidence_id:evidence.id},{public_context})
@@ -75,7 +82,11 @@ async function verifyIntakeMode(mode,scope){
     const manual=await incoming('306',{trigger:'manual'})
     const thirdParty=await incoming('307',{recipient:'other'}),unclear=await incoming('308',{recipient:'unclear'})
     const laterSkipped=await incoming('309'),earlierDraft=await incoming('310')
-    const messages=[selected,nested,old,other,floor,manual,thirdParty,unclear,laterSkipped,earlierDraft]
+    const ownQuestion=await incoming('311',{ownContext:'own_topic',body:'楼主，这个标题有什么讲究？'})
+    const ownDiscussion=await incoming('312',{ownContext:'own_topic',body:'大家都在讨论这个话题。'})
+    const ownOther=await incoming('313',{ownContext:'own_topic',recipient:'other'})
+    const ownNested=await incoming('314',{ownContext:'own_parent',body:'你在父楼是怎么想到这句的？'})
+    const messages=[selected,nested,old,other,floor,manual,thirdParty,unclear,laterSkipped,earlierDraft,ownQuestion,ownDiscussion,ownOther,ownNested]
     const pending={request_id:requestId,session:agent.session,input_bound:true,user_committed:true,event_seqs:new Set(),
       batch:core._admitWorkflowBatch({id:batchId,platform:'tieba',kind:'activity.incoming',tasks:messages.map(({task})=>task)})}
     runner.pending.set(sessionId,pending)
@@ -180,6 +191,51 @@ async function verifyIntakeMode(mode,scope){
         assert.equal(decisionFor(nested).kind,'silence')
         await assert.rejects(social.prepare(nested.input,nested.context))
         assert.throws(()=>participation.decide(reply,nested.context),/不能改成回复/)
+
+        for(const [current,kind,source_id] of [[ownQuestion,'own_topic','299'],[ownDiscussion,'own_topic','299'],[ownNested,'own_parent','456']]){
+          const envelope=JSON.parse(eventFor(current).envelope)
+          assert.equal(envelope.addressed_to_self,false)
+          assert.equal(envelope.mentioned_uids,undefined)
+          assert.equal(envelope.reply_to_uid,undefined)
+          assert.deepEqual(envelope.reply_context,{kind,source_id})
+          assert.equal(activity.get(current.task.id).metadata.workflow_admission.channel,'tieba')
+        }
+        assert.equal(activity.get(ownOther.task.id).metadata.workflow_admission,null)
+        const decisionForSource=(inbound,input)=>core.participation({...input,source_message_id:inbound.message},{agent})
+        await assert.rejects(decisionForSource(ownOther,reply),/收件对象是其他人/)
+        await decisionForSource(ownDiscussion,{action:'skip',addressee:'general',reason:'用户之间的泛聊'})
+        assert.equal(decisionFor(ownDiscussion).kind,'silence')
+        await assert.rejects(decisionForSource(ownDiscussion,reply),/不能改成回复/)
+        assert.equal(workflow.state.channelActions(eventFor(ownDiscussion).id).length,0)
+        await assert.rejects(decisionForSource(ownNested,reply),/需引用本次线索/)
+        await decisionForSource(ownNested,{...reply,context_source_id:'456'})
+        assert.equal(decisionFor(ownNested).kind,'reply')
+
+        await decisionForSource(ownQuestion,reply)
+        assert.equal(decisionFor(ownQuestion).kind,'reply')
+        const attempt=()=>social.execute(ownQuestion.input,{mode:'go',context:ownQuestion.context})
+        const prepared=await attempt(),duplicate=await attempt()
+        assert.equal(prepared.status,'queued')
+        assert.equal(prepared.action.target.reply_uid,actor)
+        assert.equal(prepared.action.target.post_id,ownQuestion.message)
+        assert.equal(prepared.action.target.sub_reply_id,undefined)
+        assert.equal(prepared.action.id,duplicate.action.id)
+        assert.equal(prepared.task.id,duplicate.task.id)
+        const bindings=workflow.state.channelActions(eventFor(ownQuestion).id)
+        assert.equal(bindings.length,1)
+        assert.equal(bindings[0].action_id,prepared.action.id)
+        let sent=0
+        social.providers.tieba.submit=async(action,{mark_network_started})=>{
+          assert.equal(action.target.post_id,ownQuestion.message)
+          assert.equal(action.target.reply_uid,actor)
+          await mark_network_started();sent++
+          return {outcome:'confirmed',proof:{source:'server_receipt',accepted:true,server_id:'995'}}
+        }
+        const action=social.outbox.get(prepared.action.id,{internal:true})
+        const grant={authorization:action.approval_token,expected_digest:action.request_digest}
+        assert.equal((await social.dispatch(action.id,grant)).status,'confirmed')
+        assert.equal((await social.dispatch(action.id,grant)).duplicate,true)
+        assert.equal(sent,1,'the contextual original has a single simulated native publication')
       }
 
       core._observeWorkflowInbound(agent.session,sdkEvent)
@@ -366,7 +422,7 @@ async function verifyControlledBilibili(){
 await verifyControlledBilibili()
 console.log('B 站回合来源、原发件箱回执和逐条来信结案验证通过，未联网')
 
-async function verifyNativeOriginReminder(platform){
+async function verifyNativeOriginReminder(platform,{privateMode=false}={}){
   const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),`companion-origin-${platform}-`))
   const owner='fixture-owner',privateSession='92b58e78-924f-4233-81c1-9899a5043434'
   const pendingSession=`platform-${platform}-fixture`,clock=()=>current
@@ -387,7 +443,7 @@ async function verifyNativeOriginReminder(platform){
     },async edit({id}){schedules.get(id).deactivated=true}}
     core=createNativeCore(fixture.ctx,{store,sdk:fixture.sdk,now:clock,schedule:false,audit_only:false,runtime_root:path.join(root,'runtime'),
       workflow:{enabled:true,originReminderSession:privateSession,channelControl:{bilibili:enabledAt,activity:enabledAt},
-        ...(platform==='tieba'?{tiebaTestThread:thread,tiebaTestAfter:enabledAt}:{})},
+        ...(platform==='tieba'?{...(privateMode?{tiebaTestAllThreads:true}:{tiebaTestThread:thread}),tiebaTestAfter:enabledAt}:{})},
       fetcher:async()=>{realRequests++;throw new Error('隔离测试禁止实际网络')}})
     await core.start()
     const controller=core.services.session_controller
@@ -410,18 +466,21 @@ async function verifyNativeOriginReminder(platform){
     session_runner.pending.set(pendingSession,task)
     return {agent,task,events:core.channelDecision({operation:'list'},{agent})}
   }
-  async function incoming(message,id){
+  async function incoming(message,id,{body=privateBody,verifiedDM=false}={}){
     const {activity,memory}=core.services,bilibili=platform==='bilibili'
-    const coordinates=bilibili?{object_type:'1',object_id:'10',root_reply_id:'20',parent_reply_id:message}:
+    const coordinates=privateMode?{recipient_uid:actor,conversation_id:'dm:'+actor,...(bilibili?{channel:'dm'}:{})}:
+      bilibili?{object_type:'1',object_id:'10',root_reply_id:'20',parent_reply_id:message}:
       {bar:'合成吧',thread_id:thread,post_id:'456',sub_reply_id:message,reply_uid:actor}
-    const conversation=bilibili?'comment:1:10:20':`thread:${thread}:456`
-    const target={...coordinates,channel:'comment',actor_uid:actor,conversation_id:conversation,...(!bilibili?{source_message_id:message}:{})}
+    const conversation=privateMode?'dm:'+actor:bilibili?'comment:1:10:20':`thread:${thread}:456`
+    const target={...coordinates,channel:privateMode?'dm':'comment',actor_uid:actor,conversation_id:conversation,...(!bilibili?{source_message_id:message}:{})}
     const source_context={platform,current_speaker_uid:actor,account_self_uid:account,visibility:'public',source_kind:'comment_reply',
       addressed_to_self:true,address_kind:'account_self',recipient_verification:'explicit_reply_uid',reply_to_uid:account}
     const evidence=await memory.ingestHumanMessage({platform,conversation_id:conversation,actor_uid:actor,
-      text:privateBody,source_message_id:(bilibili?'comment:':'reply:')+message,source_at:current,visibility:'public'})
+      text:body,source_message_id:(privateMode?'dm:':bilibili?'comment:':'reply:')+message,source_at:current,visibility:privateMode?'conversation':'public'})
     const {task:row}=activity.enqueueIncoming({platform,kind:'incoming',trigger:'incoming',human:true,heavy:false,
-      idempotency_key:'fixture-origin:'+message,target,body:privateBody,source_evidence_id:evidence.id},{public_context:JSON.stringify({source_context})})
+      idempotency_key:'fixture-origin:'+message,target,body,source_evidence_id:evidence.id},privateMode?
+      verifiedDM?{private_account_uid:account}:{}:{public_context:JSON.stringify({source_context})})
+    if(privateMode&&!verifiedDM)return {row}
     return {row,coordinates,...bindTurn(row,id)}
   }
   const defer=(bound,due_at)=>core.channelDecision({operation:'decide',decision:'defer',event_id:bound.events.events[0].event_id,
@@ -437,9 +496,101 @@ async function verifyNativeOriginReminder(platform){
     store.putDocument({id:cfg.id,type:cfg.type,expected_revision:cfg.revision,value:{...cfg.value,enabled:true,
       [platform]:{...cfg.value[platform],permissions:{...cfg.value[platform].permissions,...permissions}}}})
     store.upsertPlatformIdentity({namespace:platform,platform_uid:account,entity_id:cfg.value.account_entity_id,role:'account',display_name:'合成账号'})
+    if(privateMode){
+      const {activity,workflow,social}=core.services
+      const update=(id,mutate)=>{const doc=store.getDocument(id);return store.putDocument({id,type:doc.type,expected_revision:doc.revision,value:mutate(doc.value)})}
+      update('activity',value=>({...value,enabled:true}))
+      update(platform,value=>({...value,[platform]:{...value[platform],permissions:{...value[platform].permissions,direct_message:true},
+        ...(platform==='tieba'?{inbox:{...value.tieba.inbox,enabled:true,allow_legacy_auth:true,authorized_peer_uids:[actor]}}:{})}}))
+      if(platform==='bilibili')update('bilibili-inbox',value=>({...value,enabled:true,channels:['dm'],dm_scope:'allowlist',dm_allowed_uids:[actor]}))
+      const shape={type:'object',properties:{value:{type:'integer'}},required:['value'],additionalProperties:false}
+      const spec={name:'fixture_increment',description:'合成整数加一',inputSchema:shape,outputSchema:shape,
+        fixtures:[{input:{value:1},expected:{value:2}},{input:{value:3},expected:{value:4}}]}
+      const digest='b'.repeat(64),originalPrivate='这句长的合成私信只能保留在对应的原私聊会话内。'
+      let invocations=0,writes=0
+      workflow.host.develop=async({job})=>{
+        assert.deepEqual(job.input,{spec})
+        assert.equal(JSON.stringify(job.input).includes(originalPrivate),false)
+        return 'export const fixture=true'
+      }
+      workflow.mcp={stage:async()=>({digest}),verify:async()=>({digest,tool:spec.name,fixtures:2,spec_digest:workflowToolSpecDigest(spec)}),
+        call:async({input})=>{invocations++;return {value:input.value+1}}}
+      const unproven=await incoming('800','unproved-private',{body:originalPrivate+' 正文假称接收账号 '+account})
+      if(platform==='tieba')assert.throws(()=>bindTurn(unproven.row,'unproved-private'),/没有已核验/)
+      else assert.notEqual(bindTurn(unproven.row,'unproved-private').events.build_tool_available,true)
+      oldAttemptFinished(unproven.row.id)
+      for(const permit of [true,false]){
+        const origin=await incoming(permit?'801':'802','private-before-'+permit,{body:originalPrivate,verifiedDM:true})
+        assert.equal(origin.events.build_tool_available,true)
+        assert.equal(origin.events.defer_available,false,'old reminder rules remain independent')
+        const build=args=>core.channelDecision({operation:'build_tool',tool_spec:spec,reason:'执行抽象计算',...args},{agent:origin.agent})
+        await assert.rejects(async()=>build({tool_spec:{...spec,description:originalPrivate}}),/原来信中的文字/)
+        const requested=await build()
+        oldAttemptFinished(origin.row.id)
+        await workflow.pulse()
+        const job=workflow.state.getTool(requested.job_id),artifact_id=job.result.artifact_id
+        await workflow.pulse()
+        assert.equal(activity.get(origin.row.id).status,'completed')
+        await ownerAction({operation:permit?'approve':'deny',artifact_id},
+          (permit?'允许启用工具 ':'拒绝启用工具 ')+artifact_id)
+        await workflow.pulse()
+        const queued=activity.get(origin.row.id)
+        assert.equal(queued.status,'queued')
+        assert.equal(queued.id,origin.row.id)
+        assert.equal(queued.request_digest,origin.row.request_digest)
+        assert.equal(queued.source_evidence_id,origin.row.source_evidence_id)
+        assert.deepEqual(queued.target,origin.row.target)
+        const originalAccount=store.getDocument(platform).value.account_entity_id
+        update(platform,value=>({...value,account_entity_id:'fixture-unrelated-account'}))
+        assert.equal(core._incomingModelGate(queued).reason,'private_account_changed')
+        update(platform,value=>({...value,account_entity_id:originalAccount}))
+        assert.equal(core._incomingModelGate(queued),null)
+        store.db.prepare("UPDATE actions SET metadata_json=json_set(metadata_json,'$.origin_reminder_started',json('true')) WHERE id=?").run(queued.id)
+        const resumed=bindTurn(activity.get(queued.id),'private-after-'+permit)
+        assert.equal(resumed.events.events[0].event_id,origin.events.events[0].event_id)
+        const event=workflow.state.getEvent(origin.events.events[0].event_id)
+        assert.equal(event.envelope.account_verification,'private_inbox')
+        assert.equal(event.envelope.visibility,'conversation')
+        const invoke=()=>core.channelDecision({operation:'invoke_tool',artifact_id,input:{value:9}},{agent:resumed.agent})
+        if(permit){
+          assert.equal((await invoke()).output.value,10)
+          core.channelDecision({operation:'decide',decision:'reply'},{agent:resumed.agent})
+          const batchId=resumed.task.batch.id
+          const context={platform,session_id:pendingSession,task_id:batchId,round_id:batchId,source_scope:'activity:'+batchId,
+            autonomous:true,owner_authorized:false,conversation_id:'dm:'+actor,actor_uid:actor}
+          const kind=platform==='tieba'?'tieba.message':'bilibili.reply',target=origin.coordinates
+          await assert.rejects(social.execute({kind,target:{...target,recipient_uid:'990',conversation_id:'dm:990'},body:'跨私聊测试'},
+            {mode:'go',context}),/当前真实来信|只能回复原对象/)
+          social.providers[platform].submit=async(action,{mark_network_started})=>{
+            assert.deepEqual(action.target,target)
+            await mark_network_started();writes++
+            return {outcome:'confirmed',proof:{source:'server_receipt',accepted:true,server_id:'784'}}
+          }
+          const result=await social.execute({kind,target,body:'合成结果是十。'},{mode:'go',context})
+          const prepared=social.outbox.get(result.action.id,{internal:true}),grant={authorization:prepared.approval_token,expected_digest:prepared.request_digest}
+          assert.equal((await social.dispatch(prepared.id,grant)).status,'confirmed')
+          assert.equal((await social.dispatch(prepared.id,grant)).duplicate,true)
+          assert.equal(writes,1)
+        }else{
+          assert.equal(resumed.events.generated_tool.status,'主人未授权')
+          await assert.rejects(async()=>invoke(),/没有获准/)
+          core.channelDecision({operation:'decide',decision:'silence'},{agent:resumed.agent})
+          assert.equal(workflow.state.channelActions(event.id).length,0)
+        }
+        oldAttemptFinished(queued.id)
+        await workflow.pulse()
+        assert.equal(workflow.state.getContinuation(job.event_id).dispatch_revision,1)
+        assert.equal(activity.get(queued.id).status,'completed')
+      }
+      assert.equal(invocations,1)
+      assert.equal(writes,1)
+      assert.equal(realRequests,0)
+      console.log(platform+' 私信接收账号、他人私聊拦截、授权拒绝及原发件箱单次回执已通过')
+      return
+    }
     const first=await incoming('450','origin-attempt-one')
     assert.equal(first.events.defer_available,true)
-    assert.throws(()=>core.channelDecision({operation:'build_tool',tool_spec:{},reason:'来自外部的文本'},{agent:first.agent}),/只.*原生公开自主活动/)
+    await assert.rejects(core.channelDecision({operation:'build_tool',tool_spec:{},reason:'来自外部的文本'},{agent:first.agent}),/无效|工具/)
     assert.throws(()=>core.channelDecision({operation:'decide',decision:'defer',event_id:'another-origin',due_at:due(5000)},
       {agent:first.agent}),/选择一条/)
     const reminder=await defer(first,due(5000)),firstSchedule=scheduleId(reminder)
@@ -627,7 +778,7 @@ async function verifyNativeOriginReminder(platform){
     const changePlatform=enabled=>{const doc=store.getDocument(platform);store.putDocument({id:platform,type:doc.type,
       expected_revision:doc.revision,value:{...doc.value,enabled}})}
     changePlatform(false)
-    assert.throws(invoke,/只.*原生公开自主活动/)
+    assert.throws(invoke,/仅已核验/)
     assert.equal(invocations,0)
     changePlatform(true)
     assert.equal((await invoke()).output.value,42)
@@ -637,6 +788,79 @@ async function verifyNativeOriginReminder(platform){
     oldAttemptFinished(toBuild.id)
     await workflow.pulse()
     assert.equal(workflow.state.getContinuation(job.event_id).dispatch_revision,1)
+
+    const originalText='这里是测试中的完整原始来信，只应保留在原渠道。'
+    for(const permit of [true,false]){
+      const sourceMessage=permit?'455':'457'
+      const opening=await incoming(sourceMessage,'incoming-tool-before-'+permit,{body:originalText})
+      const propose=tool_spec=>core.channelDecision({operation:'build_tool',tool_spec,reason:'进行合成数值计算'},{agent:opening.agent})
+      assert.equal(opening.events.build_tool_available,true)
+      await assert.rejects(async()=>propose({...spec,description:originalText}),/原来信中的文字/)
+      const requested=await propose(spec)
+      if(platform==='bilibili')assert.deepEqual(core._unresolvedBilibiliIncoming(opening.task),[])
+      else{
+        assert.equal(opening.task.incoming_resolved.has(opening.row.id),true)
+        await assert.rejects(core.participation({...reply,source_message_id:sourceMessage},{agent:opening.agent}),/等待工具/)
+      }
+      await workflow.pulse()
+      const authored=workflow.state.getTool(requested.job_id)
+      const artifactId=authored.result.artifact_id
+      await ownerAction({operation:permit?'approve':'deny',artifact_id:artifactId},
+        (permit?'允许启用工具 ':'拒绝启用工具 ')+artifactId)
+      await workflow.pulse()
+      assert.equal(activity.get(opening.row.id).status,'running','approval cannot preempt the original owned turn')
+      oldAttemptFinished(opening.row.id)
+      await workflow.pulse()
+      const saved=activity.get(opening.row.id)
+      assert.equal(saved.status,'queued')
+      assert.equal(saved.id,opening.row.id)
+      assert.equal(saved.source_evidence_id,opening.row.source_evidence_id)
+      assert.equal(saved.request_digest,opening.row.request_digest)
+      assert.deepEqual(saved.target,opening.row.target)
+      assert.equal(workflow.state.getContinuation(authored.event_id).dispatch_revision,1)
+      assert.notEqual(core._incomingModelGate(saved)?.reason,'origin_reminder_inactive')
+      store.db.prepare("UPDATE actions SET metadata_json=json_set(metadata_json,'$.origin_reminder_started',json('true')) WHERE id=?").run(saved.id)
+      const resumed=bindTurn(activity.get(saved.id),'incoming-tool-after-'+permit)
+      assert.equal(resumed.events.events[0].event_id,opening.events.events[0].event_id)
+      const artifactCall=()=>core.channelDecision({operation:'invoke_tool',artifact_id:artifactId,input:{value:19}},{agent:resumed.agent})
+      const beforeInvoke=invocations
+      if(permit){
+        assert.equal(resumed.events.generated_tool.status,'ready')
+        assert.equal((await artifactCall()).output.value,38)
+        assert.equal(invocations,beforeInvoke+1)
+        const resumeBatch=resumed.task.batch.id
+        const context={platform,session_id:pendingSession,task_id:resumeBatch,round_id:resumeBatch,source_scope:'activity:'+resumeBatch,
+          autonomous:true,owner_authorized:false,conversation_id:saved.target.conversation_id}
+        if(platform==='bilibili')core.channelDecision({operation:'decide',decision:'reply'},{agent:resumed.agent})
+        else await core.participation({...reply,source_message_id:sourceMessage},{agent:resumed.agent})
+        const kind=platform+'.reply',target={...opening.coordinates,...(platform==='bilibili'?{channel:'comment'}:{})}
+        let writes=0
+        social.providers[platform].submit=async(action,{mark_network_started})=>{
+          for(const [key,value] of Object.entries(opening.coordinates))assert.equal(action.target[key],value)
+          await mark_network_started()
+          writes++
+          return {outcome:'confirmed',proof:{source:'server_receipt',accepted:true,server_id:'883'}}
+        }
+        const action=(await social.execute({kind,target,body:'计算结果是三十八。'},{mode:'go',context})).action
+        const publication=social.outbox.get(action.id,{internal:true})
+        const grant={authorization:publication.approval_token,expected_digest:publication.request_digest}
+        assert.equal((await social.dispatch(action.id,grant)).status,'confirmed')
+        assert.equal((await social.dispatch(action.id,grant)).duplicate,true)
+        assert.equal(writes,1,'the original exact recipient receives at most one native action')
+      }else{
+        assert.equal(resumed.events.generated_tool.status,'主人未授权')
+        assert.equal(resumed.events.generated_tool.artifact_id,undefined)
+        await assert.rejects(async()=>artifactCall(),/没有获准/)
+        assert.equal(invocations,beforeInvoke)
+        if(platform==='bilibili')core.channelDecision({operation:'decide',decision:'silence'},{agent:resumed.agent})
+        else await core.participation({source_message_id:sourceMessage,action:'skip',reason:'工具未获准，此轮不回复'},{agent:resumed.agent})
+        assert.equal(workflow.state.channelActions(opening.events.events[0].event_id).length,0)
+      }
+      oldAttemptFinished(saved.id)
+      await workflow.pulse()
+      assert.equal(activity.get(saved.id).status,'completed')
+      assert.equal(workflow.state.getContinuation(authored.event_id).dispatch_revision,1)
+    }
 
     const switched=await incoming('453','origin-attempt-account-change')
     const switchedReminder=await defer(switched,due(4000)),switchedSchedule=scheduleId(switchedReminder)
@@ -656,7 +880,118 @@ async function verifyNativeOriginReminder(platform){
 
 await verifyNativeOriginReminder('bilibili')
 await verifyNativeOriginReminder('tieba')
-console.log('原生延期恢复保留两平台原事件和账号，旧回执、伪造会话、取消、过期与重启均已核验，未联网')
+console.log('B 站与贴吧原任务的延期、获准和拒绝续接均通过，核对了原始目标及原发件箱的单次模拟回执，未联网')
+await verifyNativeOriginReminder('bilibili',{privateMode:true})
+await verifyNativeOriginReminder('tieba',{privateMode:true})
+
+async function verifyQQOriginToolCore(){
+  const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'companion-qq-origin-tool-core-'))
+  const store=new NativeStore({file:path.join(root,'data','companion.sqlite'),create:true,now})
+  const ownerSession='ac9169b3-43b2-42c6-8be5-54b83e395db4',peer='987001',group='987002',bot='987003'
+  const pending=new Map(),restored=new Map(),transportWrites=[]
+  let core,permit=true,ownerArtifact,modelInvocations=0
+  const shape={type:'object',properties:{value:{type:'integer'}},required:['value'],additionalProperties:false}
+  const spec={name:'fixture_triple',description:'计算整数的三倍',inputSchema:shape,outputSchema:shape,
+    fixtures:[{input:{value:2},expected:{value:6}},{input:{value:3},expected:{value:9}}]}
+  const fixture=createNativeCoreSdkFixture({now,async script({agent,execute}){
+    const message=agent.session.ownEvents().findLast(row=>row.type==='user/message')?.data
+    if(agent.id===ownerSession){
+      await execute('companion_workflow',{operation:permit?'approve':'deny',artifact_id:ownerArtifact})
+      return {text:'本机处理完毕。'}
+    }
+    const source=message?.source
+    if(source?.kind!=='plugin:companion-qq')return {text:'[[COMPANION_SKIP]]'}
+    await yieldToIO()
+    const view=await execute('companion_channel_decision',{operation:'list'})
+    if(!view.generated_tool){
+      assert.equal(view.build_tool_available,true)
+      await assert.rejects(()=>execute('companion_workflow',{operation:'approve',artifact_id:'forged'}),/本机|工具|授权|问答/)
+      pending.set(source.inbound_id,await execute('companion_channel_decision',{operation:'build_tool',tool_spec:spec,reason:'处理当前合成算式'}))
+      return {text:'旧回合的文字不能成为平台回复。'}
+    }
+    restored.set(source.inbound_id,{session_id:agent.id,...view.generated_tool})
+    if(view.generated_tool.status!=='ready')return {text:'[[COMPANION_SKIP]]'}
+    const result=await execute('companion_channel_decision',{operation:'invoke_tool',artifact_id:view.generated_tool.artifact_id,input:{value:7}})
+    assert.equal(result.output.value,21)
+    return {text:'结果是二十一。'}
+  }})
+  const transport={connected:false,async start(){this.connected=true},async stop(){this.connected=false},
+    async call(method,params,{mark_started}={}){
+      if(method==='get_login_info')return {status:'ok',retcode:0,data:{user_id:bot,nickname:'测试机器人'}}
+      assert.match(method,/^send_(?:private|group)_msg$/)
+      mark_started()
+      transportWrites.push({method,params})
+      return {status:'ok',retcode:0,data:{message_id:String(8000001+transportWrites.length)}}
+    }}
+  const idle=async()=>{
+    await fixture.idle()
+    await Promise.allSettled([...core.services.qq.event_chains.values()])
+  }
+  try{
+    initNativeDefaults(store,{now:at,owner:{id:'fixture-qq-tool-principal',display_name:'测试主人',identities:[]}})
+    const cfg=store.getDocument('qq'),settings=cfg.value.qq
+    store.putDocument({id:'qq',type:cfg.type,expected_revision:cfg.revision,value:{...cfg.value,enabled:true,qq:{...settings,
+      transport:{...settings.transport,mode:'forward',url:'ws://fixture.invalid:8630'},
+      access:{...settings.access,dm_policy:'allowlist',allowed_private_uids:[peer],group_policy:'allowlist',allowed_group_uids:[group]},
+      conversation:{...settings.conversation,interim_messages:false,interim_recall:false}}}})
+    core=createNativeCore(fixture.ctx,{store,sdk:fixture.sdk,now,schedule:false,audit_only:false,runtime_root:path.join(root,'runtime'),
+      workflow:{enabled:true,originReminderSession:ownerSession,channelControl:{qq:enabledAt}},
+      qq_connection_factory:()=>transport,fetcher:async()=>{throw Error('测试禁止实际网络')}})
+    await core.start()
+    const {workflow,qq,session_controller:controller}=core.services
+    await controller.create({session_id:ownerSession,workspace_id:core.workspace_ids.main,platform:'main',purpose:'native-origin-fixture'})
+    const digest='e'.repeat(64)
+    workflow.host.develop=async({job})=>{
+      assert.deepEqual(job.input,{spec})
+      assert.doesNotMatch(JSON.stringify(job.input),/九乘三|98700/)
+      return 'export const fixture=true'
+    }
+    workflow.mcp={stage:async()=>({digest}),verify:async()=>({digest,tool:spec.name,fixtures:2,spec_digest:workflowToolSpecDigest(spec)}),
+      call:async({input})=>{modelInvocations++;return {value:input.value*3}}}
+    for(const privateChat of [true,false]){
+      permit=privateChat
+      const from=await qq.receive({post_type:'message',message_type:privateChat?'private':'group',
+        self_id:bot,user_id:peer,group_id:group,message_id:privateChat?'88201':'88202',time:at/1000,
+        raw_message:(privateChat?'':'[CQ:at,qq='+bot+'] ')+'九乘三应该怎么算？',sender:{nickname:'合成来者'}})
+      assert.equal(from.accepted,true)
+      await idle()
+      const requested=pending.get(from.inbound_id)
+      assert.ok(requested,controller.get(from.session_id)?.error?.message)
+      const original=qq._job(from.inbound_id)
+      const initialWrites=transportWrites.length
+      assert.equal(initialWrites,privateChat?0:1)
+      await workflow.pulse()
+      const job=workflow.state.getTool(requested.job_id)
+      ownerArtifact=job.result.artifact_id
+      await workflow.pulse()
+      assert.equal(restored.has(from.inbound_id),false)
+      const ownerAgent=controller.get(ownerSession)
+      ownerAgent.followup(fixture.sdk.createUserMessage({source:{kind:'user'},content:[{type:'text',
+        text:(permit?'允许启用工具 ':'拒绝启用工具 ')+ownerArtifact}]}))
+      await idle()
+      assert.equal(workflow.state.getArtifact(ownerArtifact,{owner_scope:'fixture-qq-tool-principal'}).status,permit?'approved':'denied',ownerAgent.error?.message)
+      await workflow.pulse()
+      await idle()
+      const resumed=restored.get(from.inbound_id)
+      assert.equal(resumed?.session_id,from.session_id,controller.get(from.session_id)?.error?.message)
+      assert.equal(resumed.status,permit?'ready':'主人未授权')
+      assert.equal(qq._job(from.inbound_id).request_digest,original.request_digest)
+      assert.equal(qq._job(from.inbound_id).source_evidence_id,original.source_evidence_id)
+      assert.equal(workflow.state.getContinuation(job.event_id).dispatch_revision,1)
+      await workflow.pulse()
+      await idle()
+      assert.equal(transportWrites.length,initialWrites+(permit?1:0))
+      assert.equal(workflow.state.getContinuation(job.event_id).dispatch_revision,1)
+    }
+    assert.equal(modelInvocations,1)
+    assert.equal(transportWrites[0].params.user_id,peer)
+    console.log('QQ 原生会话收到工具批准和拒绝后各只续接一次，批准只回给原私聊，群聊拒绝后沉默，未联网')
+  }finally{
+    await core?.close();fixture.dispose();store.close();fs.rmSync(root,{recursive:true,force:true})
+  }
+}
+
+await verifyQQOriginToolCore()
 
 async function verifyWorkflowControls(){
   const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'companion-workflow-control-'))
@@ -697,6 +1032,10 @@ async function verifyWorkflowControls(){
     assert.equal(settings().channels.qq.enabled,true,'switching the workflow off preserves the chosen channels')
     currentTime+=60_000
     assert.equal(change(5,'enabled',true).channels.qq.since,currentTime,'newly enabled work starts at the real activation time')
+    assert.deepEqual(settings().offline_tools,{enabled:false,active:false})
+    assert.deepEqual(change(6,'offline_tools',true).offline_tools,{enabled:true,active:true})
+    assert.equal(core.services.workflow.autoEnableOffline(),true)
+    assert.deepEqual(change(7,'offline_tools',false).offline_tools,{enabled:false,active:false})
 
     const tiebaSettings=store.getDocument('tieba')
     store.putDocument({id:'tieba',type:tiebaSettings.type,expected_revision:tiebaSettings.revision,value:{...tiebaSettings.value,enabled:true}})
@@ -821,7 +1160,7 @@ console.log('本机主人普通来信、回合状态和提醒原帖读取验证�
 async function verifyOriginReminderBinding(){
   const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'companion-reminder-setting-'))
   const store=new NativeStore({file:path.join(root,'db','native.sqlite'),now,create:true})
-  const localId='2fb25222-1ab5-46df-bcf3-8a125398d001',startupId='2fb25222-1ab5-46df-bcf3-8a125398d002'
+  const localId='session-2fb25222-1ab5-46df-bcf3-8a125398d001',startupId='2fb25222-1ab5-46df-bcf3-8a125398d002'
   let core,fixture
   async function start({startup=false}={}){
     fixture=createNativeCoreSdkFixture({now})

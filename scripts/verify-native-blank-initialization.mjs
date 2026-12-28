@@ -14,7 +14,7 @@ try{
  for(const platform of ['main','qq','bilibili','tieba']){
   const row=store.getPersonaProfile('persona-'+platform);for(const field of ['name','self_ref','owner_address','body_md'])assert.equal(row[field],'',platform+'.'+field)
   assert.deepEqual(row.traits,{});assert.deepEqual(row.voice,emptyVoice);assert.equal(row.follow_main,false);assert.equal(profiles.resolve(platform).effective_profile_id,row.id)
-  assert.ok(!/欧鲸鲸|大肥鱼|孙笑川|嘴硬|阴阳|参考句：|性格参数：/.test(profiles.render(platform)),'blank rendering must not restore an implicit named persona')
+  assert.ok(!/欧鲸鲸|示例昵称|参考句：|性格参数：/.test(profiles.render(platform)),'blank rendering must not restore an implicit named persona')
  }
  assert.deepEqual(store.getDocument('tieba').value.tieba.bars,[])
  for(const platform of ['qq','bilibili','tieba'])assert.equal(store.getDocument(platform).value.enabled,false)

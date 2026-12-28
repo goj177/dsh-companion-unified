@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import {Readable} from 'node:stream'
 import {createNativeAdminApi,NATIVE_ADMIN_BASE} from '../native/admin-api.mjs'
 import {openNativeInstallation} from '../native/bootstrap.mjs'
-import {NativeChannelModules,nativeModuleEnabled,optionalModuleIds,previousTiebaModerationStatus} from '../native/channel-modules.mjs'
+import {NativeChannelModules,nativeModuleEnabled,nativeModuleInstalled,optionalModuleIds,previousTiebaModerationStatus} from '../native/channel-modules.mjs'
 import {createNativeCore} from '../native/core.mjs'
 import {initNativeDefaults} from '../native/defaults.mjs'
 import {NativeStore} from '../native/store.mjs'
@@ -85,6 +85,31 @@ try{
   async function stop(){
     await core.close();core=null;fixture.dispose();fixture=null
   }
+  const legacyPaused=new NativeStore({file:join(root,'legacy-paused','native.sqlite'),create:true,now:clock})
+  stores.push(legacyPaused);initNativeDefaults(legacyPaused)
+  const beforePausedQQ=patch(legacyPaused,'qq',value=>({...value,enabled:true,credential_ref:'fixture-retained-paused-qq'}))
+  const writeLegacySelection=(id,enabled)=>{
+    legacyPaused.appendJournalEvent({event_key:'optional-module:'+id+':1',event_type:'log',platform:'harness',
+      visibility:'owner',direction:'internal',status:'recorded',source_type:'native_optional_module',source_at:clock(),
+      text:'',metadata:{installed:true,enabled,revision:1}})
+  }
+  writeLegacySelection('qq',false)
+  writeLegacySelection('appearance',false)
+  writeLegacySelection('bilibili',true)
+  const selectionLog=()=>legacyPaused.db.prepare("SELECT event_key,metadata_json FROM journal_events WHERE source_type='native_optional_module' ORDER BY rowid").all()
+  const priorSelections=selectionLog()
+  const pausedApi=await start({database:legacyPaused,runtime:join(root,'legacy-paused-runtime')})
+  for(const id of ['qq','appearance','bilibili']){
+    const removed=await moduleState(pausedApi,id)
+    assert.equal(removed.status,'not_installed')
+    assert.equal(removed.installed,false)
+    assert.equal(removed.enabled,false)
+    assert.equal(nativeModuleInstalled(legacyPaused,id),false)
+  }
+  assert.equal(starts,0,'upgrade does not connect a formerly paused account')
+  assert.deepEqual(selectionLog(),priorSelections,'historical journal rows are interpreted without rewriting them')
+  assert.deepEqual(legacyPaused.getDocument('qq'),beforePausedQQ,'a legacy pause does not rewrite existing account state')
+  await stop()
   const inventory=(enabled,extra={})=>[{name:'dsh-tieba-moderation',availability:'profile',enabled,...extra}]
   assert.equal(previousTiebaModerationStatus(inventory(true,{availability:'missing'})),null)
   assert.equal(previousTiebaModerationStatus(inventory(true,{error:{code:'not-a-bundle'}})),null)
@@ -104,7 +129,7 @@ try{
     await stop()
     legacyApi=await start({...config,addons,legacyService})
     const adopted=await moduleState(legacyApi,moderation)
-    assert.equal(adopted.status,enabled?'enabled':'disabled','selected state wins even while the previous service is still loaded')
+    assert.equal(adopted.status,enabled?'enabled':'not_installed','selected state wins even while the previous service is still loaded')
     assert.equal(adopted.revision,enabled?2:1)
     assert.equal((await request(legacyApi,moderationPath)).body.available,enabled)
     await stop()
@@ -142,35 +167,42 @@ try{
   assert.doesNotMatch(await readSchema(),/"qq"|"tieba"|"bilibili"/)
   const firstQQ=await moduleState(api,'qq')
   assert.equal((await operate(api,'qq','install',firstQQ,{remote:'192.0.2.3'})).status,403)
-  await expect(api,'qq','enable',firstQQ,400)
-  const installedQQ=row(await expect(api,'qq','install',firstQQ,200,'disabled'),'qq')
+  for(const operation of ['enable','disable'])await expect(api,'qq',operation,firstQQ,400)
+  const installedQQ=row(await expect(api,'qq','install',firstQQ,200,'enabled'),'qq')
+  assert.equal(installedQQ.installed,true)
+  assert.equal(installedQQ.enabled,true)
+  assert.equal(installedQQ.active,true)
   assert.equal((await request(api,'/snapshot')).body.capabilities.authentication.qq,true)
-  await expect(api,'qq','enable',firstQQ,409)
-  assert.equal((await request(api,'/documents/qq',{method:'POST',body:{expected_revision:store.getDocument('qq').revision,patch:{enabled:true}}})).status,400)
-  const enabledQQ=row(await expect(api,'qq','enable',installedQQ,200,'enabled'),'qq')
+  await expect(api,'qq','install',firstQQ,409)
+  const sameQQ=row(await expect(api,'qq','install',installedQQ,200,'enabled'),'qq')
+  assert.deepEqual(sameQQ,installedQQ)
+  const setQQEnabled=enabled=>request(api,'/documents/qq',{method:'POST',body:{expected_revision:store.getDocument('qq').revision,patch:{enabled}}})
+  assert.equal((await setQQEnabled(false)).status,400)
   await pause()
   assert.equal(starts,1)
   assert.match(await readSchema(),/"qq"/)
   assert.doesNotMatch(await readSchema(),/"tieba"|"bilibili"/)
-  await expect(api,'qq','disable',enabledQQ,200,'disabled')
+  const removedQQ=row(await expect(api,'qq','uninstall',installedQQ,200,'not_installed'),'qq')
+  assert.equal(removedQQ.enabled,false)
+  assert.equal((await request(api,'/snapshot')).body.capabilities.authentication.qq,false)
+  assert.equal((await setQQEnabled(true)).status,400)
   await pause()
   assert.equal(stops,1)
   assert.doesNotMatch(await readSchema(),/"qq"/)
   const absentBili=await moduleState(api,'bilibili')
   assert.equal(absentBili.status,'not_installed')
-  const installedBili=row(await expect(api,'bilibili','install',absentBili,200,'disabled'),'bilibili')
-  const enabledBili=row(await expect(api,'bilibili','enable',installedBili,200,'enabled'),'bilibili')
+  const installedBili=row(await expect(api,'bilibili','install',absentBili,200,'enabled'),'bilibili')
   assert.match(await readSchema(),/"bilibili"/)
   assert.doesNotMatch(await readSchema(),/"qq"|"tieba"/)
-  await expect(api,'bilibili','disable',enabledBili,200,'disabled')
+  await expect(api,'bilibili','uninstall',installedBili,200,'not_installed')
 
   const appearance=await moduleState(api,'appearance')
-  const installedAppearance=row(await expect(api,'appearance','install',appearance,200,'disabled'),'appearance')
-  const attempts=await Promise.all([operate(api,'appearance','enable',installedAppearance),operate(api,'appearance','uninstall',installedAppearance)])
+  const installedAppearance=row(await expect(api,'appearance','install',appearance,200,'enabled'),'appearance')
+  const attempts=await Promise.all([operate(api,'appearance','uninstall',installedAppearance),operate(api,'appearance','uninstall',installedAppearance)])
   assert.deepEqual(attempts.map(result=>result.status).sort(),[200,409])
-  let theme=await moduleState(api,'appearance')
-  if(!theme.installed)theme=row(await expect(api,'appearance','install',theme,200,'disabled'),'appearance')
-  if(!theme.enabled)await expect(api,'appearance','enable',theme,200,'enabled')
+  const removedTheme=await moduleState(api,'appearance')
+  assert.equal(removedTheme.status,'not_installed')
+  await expect(api,'appearance','install',removedTheme,200,'enabled')
 
   const absentTieba=await moduleState(api,'tieba')
   const absentModeration=await moduleState(api,moderation)
@@ -185,8 +217,7 @@ try{
   assert.equal(oldEntry.body.error,'吧务设置已移至「欧鲸鲸 → 平台 → 贴吧 → 贴吧-吧务管理」')
   assert.equal((await request(api,moderationPath)).body.available,false)
   await assert.rejects(core.read('tieba','browse',{bar:'合成吧'},localOwner),/模块管理/)
-  const installedTieba=row(await expect(api,'tieba','install',absentTieba,200,'disabled'),'tieba')
-  await expect(api,'tieba','enable',installedTieba,200,'enabled')
+  await expect(api,'tieba','install',absentTieba,200,'enabled')
   await pause()
   assert.match(await readSchema(),/"tieba"/)
   assert.doesNotMatch(await readSchema(),/"bilibili"|"qq"/)
@@ -199,22 +230,30 @@ try{
       quote:'合成片段',reason:'虚构处置预览',source_message_id:'456',thread_id:'123',decided_at:clock()},
     target:{operation:'delete_reply',bar,label:'删回复',target_kind:'reply',forum_id:'789',target_label:'处置预览',thread_id:'123',post_id:'456'},
   }})
-  const childInstalled=row(await expect(api,moderation,'install',absentModeration,200,'disabled'),moderation)
   const modeRequest={method:'POST',body:{mode:'confirm'}}
   assert.equal((await request(api,'/tieba/moderation/mode',modeRequest)).status,503)
-  await expect(api,moderation,'enable',absentModeration,409)
-  const childEnabled=row(await expect(api,moderation,'enable',childInstalled,200,'enabled'),moderation)
+  const childInstalled=row(await expect(api,moderation,'install',absentModeration,200,'enabled'),moderation)
+  await expect(api,moderation,'install',absentModeration,409)
   const visible=await request(api,moderationPath)
   assert.equal(visible.body.available,true)
   assert.equal(visible.body.operations.length,15)
   assert.equal(visible.body.mode,'auto')
   assert.equal(visible.body.actions[0].id,retainedAssessment.id)
   assert.deepEqual((await request(api,'/tieba/moderation/rules?bar='+encodeURIComponent(bar))).body.document,retainedRules)
-  const childPaused=row(await expect(api,moderation,'disable',childEnabled,200,'disabled'),moderation)
+  const childUninstalled=row(await expect(api,moderation,'uninstall',childInstalled,200,'not_installed'),moderation)
   assert.equal(nativeModuleEnabled(store,'tieba'),true)
   assert.equal((await request(api,moderationPath)).body.available,false)
   assert.equal((await request(api,'/tieba/moderation/execute',{method:'POST',body:{id:retainedAssessment.id,expected_revision:1,confirmed:true}})).status,503)
-  await expect(api,moderation,'enable',childPaused,200,'enabled')
+  await expect(api,moderation,'install',childUninstalled,200,'enabled')
+  patch(store,'settings',value=>({...value,enabled:false}))
+  for(const id of ['tieba',moderation]){
+    const globallyPaused=await moduleState(api,id)
+    assert.equal(globallyPaused.installed,true)
+    assert.equal(globallyPaused.status,'enabled')
+    assert.equal(globallyPaused.active,false)
+  }
+  assert.equal(nativeModuleEnabled(store,'tieba'),false)
+  patch(store,'settings',value=>({...value,enabled:true}))
   const {activity,social}=core.services
   const action=social.outbox.prepare({platform:'tieba',kind:'tieba.reply',target:{thread_id:'123',post_id:'456'},
     body:'已授权待发合成原稿',idempotency_key:'optional-module-held-publication',approval:'authorized',not_before:0}).action
@@ -223,7 +262,7 @@ try{
   const pending={action:social.outbox.get(action.id,{internal:true}),carrier:activity.get(carrier.id)}
   assert.equal(core._workflowIdle(),false)
   const enabledTieba=await moduleState(api,'tieba')
-  const pausedTieba=row(await expect(api,'tieba','disable',enabledTieba,200,'disabled'),'tieba')
+  const removedTieba=row(await expect(api,'tieba','uninstall',enabledTieba,200,'not_installed'),'tieba')
   const childUnderDisabledParent=await moduleState(api,moderation)
   assert.equal(childUnderDisabledParent.status,'enabled')
   assert.equal(childUnderDisabledParent.active,false)
@@ -234,8 +273,14 @@ try{
   assert.equal((await request(api,'/snapshot')).body.capabilities.rounds.tieba,false)
   assert.equal((await request(api,'/platforms/tieba/check-inbox',{method:'POST',body:{}})).status,503)
   assert.equal((await request(api,'/rounds',{method:'POST',body:{platform:'tieba'}})).status,400)
-  await expect(api,'tieba','uninstall',pausedTieba,200,'not_installed')
-  const childRemoved=row(await expect(api,moderation,'uninstall',childUnderDisabledParent,200,'not_installed'),moderation)
+  await expect(api,moderation,'install',childUnderDisabledParent,400)
+  const restoredTieba=row(await expect(api,'tieba','install',removedTieba,200,'enabled'),'tieba')
+  const restoredChild=await moduleState(api,moderation)
+  assert.equal(restoredChild.revision,childUnderDisabledParent.revision)
+  assert.equal(restoredChild.active,true)
+  assert.equal((await request(api,moderationPath)).body.available,true)
+  await expect(api,'tieba','uninstall',restoredTieba,200,'not_installed')
+  const childRemoved=row(await expect(api,moderation,'uninstall',restoredChild,200,'not_installed'),moderation)
   await expect(api,moderation,'install',childRemoved,400)
   assert.deepEqual(store.getDocument(rulesId),retainedRules)
   assert.deepEqual(store.getDocument(retainedAssessment.id),retainedAssessment)
@@ -260,10 +305,10 @@ try{
   const readOnlyApi=createNativeAdminApi({store:readOnly})
   const readOnlyAppearance=await moduleState(readOnlyApi,'appearance')
   assert.equal(readOnlyAppearance.editable,false)
-  await expect(readOnlyApi,'appearance','disable',readOnlyAppearance,403)
+  await expect(readOnlyApi,'appearance','uninstall',readOnlyAppearance,403)
   assert.equal(network,0)
   assert.equal(fixture.stats.model_streams,0)
-  console.log('PASS optional modules: fresh opt-in, legacy continuity, independent installation and activation, rollback-safe pause, exact retained action and carrier, no network')
+  console.log('PASS optional modules: install starts, uninstall stops, old paused states stay off without rewriting, global pause is independent, settings and pending records survive, no network')
 }finally{
   await core?.close()
   fixture?.dispose()

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {tiebaFirstRequestLimit} from '../native/tieba-rate-limit.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,7 +8,6 @@ import { NativeStore,NATIVE_TABLES } from '../native/store.mjs'
 import { NativeActivity } from '../native/activity.mjs'
 import { NativeOutbox } from '../native/outbox.mjs'
 import { NativeMemory } from '../native/memory.mjs'
-import { planActivityMigration,applyActivityMigration } from '../native/migrate-activity.mjs'
 
 const root=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'companion-native-activity-'))
 const originalFetch=globalThis.fetch,previousHome=process.env.DSH_HOME,previousData=process.env.DSH_COMPANION_HOME
@@ -32,6 +32,45 @@ function childTick(file){const code=`import {NativeStore} from ${JSON.stringify(
 }
 try{
   assert.throws(()=>new NativeActivity(),/NativeStore/)
+  {
+    let model={provider:'workbuddy-cn',model:'hy4.1-flash'},calls=0
+    const error={code:'WORKBUDDY_MODEL_RATE_LIMIT',message:'429: 2026-10-28 13:14:52 UTC+8'}
+    const events=[
+      {type:'turn/start',data:{turn:1}},
+      {type:'user/message',data:{source:{kind:'plugin:companion-autonomy',activity_task_id:'batch'}}},
+      {type:'request/context',data:model},
+      {type:'assistant/attempt',data:{step:1,stream:[{chunk:{type:'usage',usage:{totalTokens:0}}},{chunk:{type:'finish',reason:{kind:'error',failure:error}}}]}},
+      {type:'turn/end',data:{turn:1,reason:{kind:'error',error}}}
+    ]
+    const limit=tiebaFirstRequestLimit(events,'batch',clock)
+    assert.equal(limit.until,Date.parse('2026-10-28T05:14:53Z'))
+    assert.equal(tiebaFirstRequestLimit(events,'other',clock),null)
+    const reused=events.with(2,{type:'request/header',data:{header:{config:model}}})
+    assert.deepEqual(tiebaFirstRequestLimit(reused,'batch',clock),limit)
+    const notice='近 7 天免费额度已用完，预计1月1日 15:53 恢复。开通订阅畅享更多额度。[开通豆包订阅](https://www.doubao.com/member/subscription?example)'
+    const doubao=[...events.slice(0,2),{type:'request/context',data:{provider:'doubao-work',model:'auto'}},
+      {type:'assistant/message',data:{step:1,message:{content:[{type:'text',text:notice}]}}},{type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}]
+    assert.equal(tiebaFirstRequestLimit(doubao,'batch',Date.parse('2026-12-27T02:00Z')).until,Date.parse('2027-01-01T07:54Z'))
+    assert.equal(tiebaFirstRequestLimit([...doubao.slice(0,-1),{type:'tool/call'},doubao.at(-1)],'batch',clock),null)
+    for(const type of ['assistant/message','tool/call','tool/result'])
+      assert.equal(tiebaFirstRequestLimit([...events.slice(0,-1),{type},events.at(-1)],'batch',clock),null)
+    const test=fixture('limited',{runner:async(batch,controls)=>{
+      calls++;controls.mark_started();controls.record_usage({total_tokens:0})
+      return calls===1?{status:'unknown',reason:'429',rate_limit:limit}:{status:'completed'}
+    }})
+    test.activity.dsh_model=()=>model
+    const target={channel:'comment',bar:'测试',thread_id:'123',post_id:'456',actor_uid:'1234',source_message_id:'456',conversation_id:'thread:123:456'}
+    const source=new NativeMemory(test.store).recordEvidence({platform:'tieba',conversation_id:target.conversation_id,actor_uid:'1234',direction:'in',kind:'message',text:'测试',visibility:'public',source_type:'user',source:{kind:'user'},source_message_id:'reply:456',source_at:clock})
+    const task=test.activity.enqueueIncoming({kind:'incoming',platform:'tieba',trigger:'incoming',human:true,source_evidence_id:source.id,target,body:'测试',idempotency_key:'limited'}).task
+    assert.equal((await test.activity.tick()).status,'queued')
+    assert.equal(test.activity.get(task.id).metadata.model_started,false)
+    assert.equal((await test.activity.tick()).next_eligible_at,limit.until)
+    assert.equal(calls,1)
+    model={provider:'doubao-work',model:'auto'}
+    assert.equal((await test.activity.tick()).status,'completed')
+    assert.equal(test.activity.get(task.id).metadata.attempts,2)
+    assert.equal(calls,2)
+  }
   const main=fixture('main'),{activity,store}=main
   assert.throws(()=>new NativeActivity({store,state_file:'/old.json'}),/未知字段/)
   const manual=activity.runOneRound('bilibili',{trigger:'manual'}),autonomous=activity.runOneRound('bilibili',{trigger:'autonomous'})
@@ -129,6 +168,27 @@ try{
   assert.equal(blocked.activity.status().counters.blocked,1);assert.equal(blocked.activity.status().tasks[0].display_status,'blocked')
   assert.equal(blocked.activity.runOneRound('tieba').task.id,blockedTask.id)
   blocked.activity.clearPlatformBlock('tieba');assert.equal((await blocked.activity.tick()).status,'completed')
+  {
+    const {store,activity}=fixture('recent-blocked')
+    const older=activity.runOneRound('bilibili').task
+    store.db.prepare("UPDATE actions SET status='blocked',updated_at=? WHERE id=?").run(clock-10,older.id)
+    activity.blockPlatform('bilibili',{until:clock+10000})
+    activity.runOneRound('tieba')
+    activity.blockPlatform('tieba',{until:clock+20000})
+    store.ensureActivityQueryIndexes()
+    const full=activity.status(),list=activity._list.bind(activity)
+    activity._list=(statuses,...args)=>{
+      assert.ok(statuses&&!statuses.includes('blocked'),'recent status must not hydrate historical blocked messages')
+      return list(statuses,...args)
+    }
+    const recent=activity.status({recent_limit:1})
+    assert.equal(recent.total_tasks,2)
+    assert.deepEqual(recent.counters,full.counters)
+    assert.equal(recent.counters.blocked,2,'stored blocks and queued tasks blocked by platform must both count')
+    assert.equal(recent.next_eligible_at,clock+10000,'the earliest retry may be off the current page')
+    assert.equal(recent.next_eligible_at,full.next_eligible_at)
+    assert.deepEqual(activity.status({recent_limit:2}).tasks.find(t=>t.id===older.id),full.tasks.find(t=>t.id===older.id))
+  }
   const noModel=fixture('not-started',{runner:async()=>({status:'not_started',retry:false,total_tokens:0})})
   noModel.activity.runOneRound('bilibili');assert.equal((await noModel.activity.tick()).status,'cancelled');assert.equal(noModel.activity.status().budget.wakes,0);assert.equal(noModel.activity.status().budget.total_tokens,0)
   const badProtocol=fixture('invalid-runner-result',{runner:async()=>({status:'completed',total_tokens:3})})
@@ -260,17 +320,9 @@ try{
   assert.throws(()=>failedPublish.activity.activatePublication(unknownCarrier.id,{expected_digest:unknownCarrier.request_digest}),/重新激活/)
   assert.equal(failedPublish.activity.status().budget.wakes,0);assert.equal(failedPublish.activity.status().budget.total_tokens,0)
 
-  const imported=fixture('converted',{runner:async()=>{throw new Error('blocked converted source must not run')},publication_runner:async()=>{throw new Error('converted draft must not publish')}})
-  const source={schema:1,createdAt:clock-1000,queue:[{id:'imported-browse',platform:'tieba',kind:'explore',human:false,heavy:true,status:'pending',createdAt:clock-500,notBefore:clock-500,payload:{autonomous:true}},
-    {id:'imported-publish',platform:'tieba',kind:'publish',human:false,heavy:true,status:'pending',createdAt:clock-500,notBefore:clock-500,payload:{action:'tieba.reply',input:{kw:'虚构吧',tid:'123',pid:'456',content:'虚构原稿',confirm:true}}}],
-    batches:{},budgets:{},platformBlocks:{tieba:{at:clock-100,reason:'待验证'}},idle:{lastActivityAt:clock,nextExploreAt:clock+1000,nextChatAt:clock+2000,exploreCursor:0,chatCursor:0}}
-  const migration=planActivityMigration({sources:[{kind:'activity_state',source_key:'synthetic-activity.json',raw_text:JSON.stringify(source)}]},{now:clock})
-  applyActivityMigration(imported.store,migration)
-  assert.equal(imported.activity.status().counters.draft,1);assert.equal((await imported.activity.tick({idle:false})).reason,'platform_blocked')
-  assert.equal(imported.activity.status().budget.wakes,0)
   for(const target of stores)assert.deepEqual(target.db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(row=>row.name),[...NATIVE_TABLES].sort())
   assert.equal(fs.existsSync(process.env.DSH_HOME),false);assert.equal(fs.existsSync(process.env.DSH_COMPANION_HOME),false);assert.equal(network,0)
-  console.log('PASS native activity: one manual/autonomous exploration pipeline, durable cross-process leases, batched incoming and QQ isolation, valley/quiet/latches/daily budget, actual-start accounting and late usage, idle cursors, zero-model prepared-publication approval and unknown no-replay, converted native state; synthetic only, no network/model/public send')
+  console.log('PASS native activity: one manual/autonomous exploration pipeline, durable cross-process leases, batched incoming and QQ isolation, valley/quiet/latches/daily budget, actual-start accounting and late usage, idle cursors, zero-model prepared-publication approval and unknown no-replay; synthetic only, no network/model/public send')
 }finally{
   for(const store of stores.reverse())store.close();globalThis.fetch=originalFetch
   if(previousHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=previousHome

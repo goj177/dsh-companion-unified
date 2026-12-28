@@ -17,7 +17,8 @@ let networkCalls=0,clock=Date.parse('2026-11-30T04:00:00Z'),store,workflow,qq,en
 globalThis.fetch=async()=>{networkCalls++;throw new Error('synthetic QQ fixture forbids network')}
 const bot='30001',member='10002',other='10003',group='20001',cutoff=clock
 const agents=new Map(),submitted=[],sent=[],turnSources=[]
-const controlledActivities=new Map(),deferredTurns=new Set(),reminderSources=new Map(),sdkRequests=new Set()
+const controlledActivities=new Map(),deferredTurns=new Set(),reminderSources=new Map(),toolSources=new Map(),sdkRequests=new Set()
+const restoredSessions=[]
 let beforeSyntheticSubmit
 const sessions={
   async create({session_id}){
@@ -25,7 +26,7 @@ const sessions={
     agents.set(session_id,{events,session:{header:{id:session_id},snapshotEvents:()=>[...events]}})
     return {session_id}
   },
-  async resume(input){return this.create(input)},
+  async resume(input){restoredSessions.push(input.session_id);return this.create(input)},
   get(id){return agents.get(id)},
   async prompt(input){
     const key=input.session_id+':'+(input.request_id??input.source.inbound_id)
@@ -73,7 +74,7 @@ try{
     conversation:{...value.qq.conversation,interim_messages:true,interim_recall:false}}}))
   change('activity',value=>({...value,qq:{...value.qq,group_conversations:['group:'+group],quiet_start_hour:1,quiet_end_hour:8}}))
   const memory=new NativeMemoryRuntime({store,now:()=>clock})
-  const transport={connected:true,async start(){},async stop(){this.connected=false},
+  const transport={connected:true,async start(){this.connected=true},async stop(){this.connected=false},
     async call(api,args,{mark_started}={}){
       if(api==='get_login_info')return {status:'ok',retcode:0,data:{user_id:bot,nickname:'合成机器人'}}
       assert.match(api,/^send_(?:private|group)_msg$/)
@@ -92,12 +93,12 @@ try{
     turnSources.push(source)
     for(const event of events(source)){
       const prior=workflow.getDecision(event.id)
-      if(!prior||prior.kind==='wake'&&prior.data.turn_id!==source.turn_id)workflow.putDecision({
+      if(!prior||['wake','build_tool'].includes(prior.kind)&&prior.data.turn_id!==source.turn_id)workflow.putDecision({
         event_id:event.id,expected_revision:prior?.revision??0,kind,data:{session_id:source.session_id,turn_id:source.turn_id},
       })
     }
   }
-  qq=new NativeQQ({store,session_controller:sessions,memory_runtime:memory,connection_factory:()=>transport,now:()=>clock,
+  const makeQQ=()=>new NativeQQ({store,session_controller:sessions,memory_runtime:memory,connection_factory:()=>transport,now:()=>clock,
     channel_workflow:{enabled:({source_at,received_at})=>enabled&&received_at>=cutoff&&source_at>=cutoff,
       decide:({source,kind})=>decide(source,kind),authorize:({source})=>({decisions:events(source).map(event=>{
         const decision=workflow.getDecision(event.id)
@@ -106,11 +107,13 @@ try{
         return {event_id:event.id,decision_revision:decision.revision}
       })}),bindAction:input=>workflow.bindChannelAction(input),assertAction:input=>workflow.assertChannelAction(input),
       originReminderSource:id=>reminderSources.get(id),
+      originToolSource:id=>toolSources.get(id),
       deferred:source=>deferredTurns.has(source.turn_id),
       isControlledActivity:id=>controlledActivities.has(id),activityScope:({session_id,sdk_turn_id,conversation_id})=>{
         const source=controlledActivities.get(session_id)
         return source?.turn_id===sdk_turn_id&&source?.conversation_id===conversation_id?source:null
       }}})
+  qq=makeQQ()
   await qq.start()
   const first=await incoming(1)
   assert.deepEqual(qq._job(first.inbound_id).metadata.workflow_account,{account_uid:bot,provider:'onebot'})
@@ -244,19 +247,20 @@ try{
   await end(legacy.sid,legacy.turn,'已有自主任务按原方式发送。')
   assert.equal(sent.length,sentBeforeActivity+3)
   change('settings',value=>({...value,memory:{...value.memory,enabled:true}}))
-  const deferredInbound=async(sourceId,turn)=>{
+  const deferredInbound=async(sourceId,turn,{tool=false,privateChat=true}={})=>{
     clock+=1000
-    const received=await incoming(sourceId,member,{privateChat:true})
+    const received=await incoming(sourceId,member,{privateChat})
     await begin(received.session_id,turn)
     assert.equal(qq.deferredInboundSource(received.session_id),null,'SDK must consume the real original input before deferring')
     await committed(received.session_id,[received.inbound_id])
     const source=qq.deferredInboundSource(received.session_id,{agent:agents.get(received.session_id)})
     assert.ok(source)
     const event=events(qq.workflowSource(received.session_id))[0]
-    const handoff_id='event:'+createHash('sha256').update('synthetic-official-reminder:'+sourceId).digest('hex')
-    workflow.putDecision({event_id:event.id,expected_revision:0,kind:'wake',data:{session_id:source.session_id,turn_id:source.turn_id}})
+    const handoff_id='event:'+createHash('sha256').update((tool?'synthetic-tool-handoff:':'synthetic-official-reminder:')+sourceId).digest('hex')
+    workflow.putDecision({event_id:event.id,expected_revision:0,kind:tool?'build_tool':'wake',data:{session_id:source.session_id,turn_id:source.turn_id}})
     deferredTurns.add(source.turn_id)
-    reminderSources.set(handoff_id,source)
+    if(tool)toolSources.set(handoff_id,{source,dispatch_ready:false})
+    else reminderSources.set(handoff_id,source)
     return {...received,turn,source,event,handoff_id}
   }
   const handoff=entry=>qq.requeueDeferredInbound({handoff_id:entry.handoff_id,...entry.source})
@@ -355,10 +359,132 @@ try{
   }
   assert.equal(qq._job(writes.inbound_id).status,'completed')
   assert.equal(sent.length,oldSendCount+1)
+
+  const beforeToolSends=sent.length,privateConversation='private:'+member
+  const tool=await deferredInbound(35,35,{tool:true})
+  assert.equal(handoff(tool),'waiting')
+  await end(tool.session_id,35,'旧 SDK 回合不得发表。')
+  const toolOriginal=qq._job(tool.inbound_id)
+  const setReady=entry=>toolSources.set(entry.handoff_id,{source:entry.source,dispatch_ready:true})
+  assert.equal(qq._job(tool.source.turn_id).metadata.workflow_deferred,true)
+  assert.equal(qq._job(tool.source.turn_id).metadata.delivery_status,'skipped')
+  assert.equal(sent.length,beforeToolSends)
+  assert.equal(handoff(tool),'requeued')
+  assert.equal(handoff(tool),'duplicate')
+  reminderSources.set(tool.handoff_id,tool.source)
+  assert.equal(handoff(tool),'blocked','dual authorities for a single receipt are rejected')
+  reminderSources.delete(tool.handoff_id)
+  const priorSubmissions=submitted.length
+  assert.deepEqual(await qq.drain(privateConversation),{queued:true})
+  await qq.stop()
+  agents.delete(tool.session_id)
+  qq=makeQQ()
+  await qq.start()
+  assert.deepEqual(await qq.drain(privateConversation),{queued:true})
+  assert.equal(submitted.length,priorSubmissions,'restarting before workflow completion leaves the native job held')
+  assert.equal(restoredSessions.includes(tool.session_id),false,'a held handoff does not resume the SDK session')
+  assert.equal(qq._job(tool.inbound_id).status,'queued')
+  assert.deepEqual(qq._job(tool.inbound_id).target,toolOriginal.target)
+  assert.equal(qq._job(tool.inbound_id).request_digest,toolOriginal.request_digest)
+  assert.equal(qq._job(tool.inbound_id).source_evidence_id,toolOriginal.source_evidence_id)
+
+  setReady(tool)
+  beforeSyntheticSubmit=input=>{
+    if(input.request_id==='qq-origin-resume:'+tool.handoff_id)toolSources.set(tool.handoff_id,{source:tool.source,dispatch_ready:false})
+  }
+  assert.deepEqual(await qq.drain(privateConversation),{submitted:false,status:'queued'})
+  assert.equal(submitted.length,priorSubmissions,'the final pre-submit check can release a waiting handoff without consuming it')
+  beforeSyntheticSubmit=undefined
+  setReady(tool)
+  assert.equal((await qq.drain(privateConversation)).submitted,true)
+  assert.deepEqual(restoredSessions.filter(id=>id===tool.session_id),[tool.session_id])
+  assert.equal(submitted.at(-1).request_id,'qq-origin-resume:'+tool.handoff_id)
+  assert.equal(submitted.at(-1).source.inbound_id,toolOriginal.id)
+  await begin(tool.session_id,36)
+  await committed(tool.session_id,[toolOriginal.id])
+  assert.equal(events(qq.workflowSource(tool.session_id))[0].id,tool.event.id)
+  await end(tool.session_id,36,'原来信工具任务复议后的最终回复。')
+  const toolActions=workflow.channelActions(tool.event.id)
+  assert.equal(toolActions.length,1)
+  assert.equal(qq.outbox.get(toolActions[0].action_id).receipt.accepted,true)
+  assert.equal(handoff(tool),'duplicate')
+  await qq.flush()
+  assert.equal(sent.length,beforeToolSends+1)
+
+  const groupTool=await deferredInbound(37,37,{tool:true,privateChat:false})
+  await end(groupTool.session_id,37,'申请隔离工具之后旧群聊不会发。')
+  const groupJob=qq._job(groupTool.inbound_id)
+  const replaceMetadata=store.db.prepare('UPDATE actions SET metadata_json=? WHERE id=?')
+  replaceMetadata.run(JSON.stringify({...groupJob.metadata,mention_uids:[]}),groupJob.id)
+  assert.equal(handoff(groupTool),'blocked','a callback cannot substitute for evidence that a group message actually mentioned the bot')
+  replaceMetadata.run(JSON.stringify(groupJob.metadata),groupJob.id)
+  assert.equal(handoff(groupTool),'requeued')
+  assert.deepEqual(await qq.drain(conversation),{queued:true})
+  setReady(groupTool)
+  assert.equal((await qq.drain(conversation)).submitted,true)
+  await begin(groupTool.session_id,38)
+  await committed(groupTool.session_id,[groupTool.inbound_id])
+  assert.equal(qq.workflowSource(groupTool.session_id).conversation_id,conversation)
+  await end(groupTool.session_id,38,'[[COMPANION_SKIP]]')
+  assert.equal(handoff(groupTool),'duplicate')
+  assert.equal(sent.length,beforeToolSends+1,'a resolved handoff can resume the original group and still choose silence')
+
+  const revokedTool=await deferredInbound(39,39,{tool:true})
+  await end(revokedTool.session_id,39,'原回合保持静默。')
+  assert.equal(handoff(revokedTool),'requeued')
+  toolSources.delete(revokedTool.handoff_id)
+  assert.equal((await qq.drain(privateConversation)).status,'blocked')
+  assert.equal(qq._job(revokedTool.inbound_id).status,'blocked')
+  assert.equal(handoff(revokedTool),'blocked')
+  assert.equal(sent.length,beforeToolSends+1)
+  // An owner mention arriving mid-answer must not invalidate the first
+  // source or become a submitted message with no turn of its own.
+  change('activity',v=>({...v,qq:{...v.qq,owner_conversation:'private:'+member}}))
+  change('qq',v=>({...v,qq:{...v.qq,conversation:{...v.qq.conversation,new_message_policy:'steer'}}}))
+  let steers=0
+  sessions.steer=async input=>{steers++;return sessions.prompt(input)}
+  const active=await incoming(401)
+  await begin(active.session_id,401)
+  await committed(active.session_id,[active.inbound_id])
+  const follow=await incoming(402)
+  assert.equal(qq._job(follow.inbound_id).metadata.is_admin,true)
+  assert.equal(steers,0)
+  assert.equal(qq._job(follow.inbound_id).status,'queued')
+  assert.equal(qq.workflowSource(active.session_id).inbound_id,active.inbound_id)
+  await end(active.session_id,401,'[[COMPANION_SKIP]]')
+  assert.equal(qq._job(follow.inbound_id).status,'submitted')
+  await begin(follow.session_id,402)
+  await committed(follow.session_id,[follow.inbound_id])
+  assert.equal(qq.workflowSource(follow.session_id).inbound_id,follow.inbound_id)
+  const count=sent.length
+  await end(follow.session_id,402,'单独回复第二条。')
+  await qq.flush()
+  assert.equal(sent.length,count+1)
+  assert.equal(qq._job(follow.inbound_id).status,'completed')
+  assert.equal(submitted.filter(x=>x.source.inbound_id===follow.inbound_id).length,1)
+  const priorStatus=sessions.status
+  sessions.status=async()=>({busy:true})
+  const afterRestart=await incoming(403)
+  assert.equal(qq._job(afterRestart.inbound_id).status,'queued')
+  sessions.status=priorStatus
+  await qq.stop()
+  agents.delete(afterRestart.session_id)
+  qq=makeQQ()
+  await qq.start()
+  assert.equal(restoredSessions.at(-1),afterRestart.session_id)
+  assert.equal(qq._job(afterRestart.inbound_id).status,'submitted')
+  await begin(afterRestart.session_id,403)
+  await committed(afterRestart.session_id,[afterRestart.inbound_id])
+  assert.equal(qq.workflowSource(afterRestart.session_id).inbound_id,afterRestart.inbound_id)
+  await end(afterRestart.session_id,403,'重启后只回一遍。')
+  await qq.flush()
+  assert.equal(sent.length,count+2)
+  assert.equal(submitted.filter(x=>x.source.inbound_id===afterRestart.inbound_id).length,1)
   assert.equal(networkCalls,0)
   assert.ok(turnSources.length>=4)
   console.log('PASS native QQ workflow: authenticated incoming and autonomous decisions, only current act can send, durable send fence; synthetic transport only')
   console.log('PASS native QQ origin reminder: authenticated old source and exact handoff, no prior or duplicate delivery, native original-conversation receipt after a fresh decision; synthetic transport only')
+  console.log('PASS native QQ MCP handoff: private and mentioned group origins, restart with uncommitted continuation, final proof recheck, duplicate and revoked handoffs; synthetic transport only')
 }finally{
   await qq?.stop()
   workflow?.close()

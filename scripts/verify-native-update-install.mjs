@@ -98,7 +98,7 @@ try{
   assert.equal(snapshot.body.updates.installation.status,'ready')
   assert.equal(f.calls.length,0,'opening settings must not contact GitHub')
   assert.equal((await request(f.api,'/updates/install',{body:{expected_version:version},owner:false})).status,403)
-  assert.equal((await request(f.api,'/updates/install',{body:{expected_version:version},remote:'10.0.0.2'})).status,403)
+  assert.equal((await request(f.api,'/updates/install',{body:{expected_version:version},remote:'192.0.2.2'})).status,403)
   assert.equal((await request(f.api,'/updates/install',{body:{expected_version:version},headers:{'sec-fetch-site':'cross-site'}})).status,403)
   assert.equal((await request(f.api,'/updates/install',{body:{expected_version:version,url:'https://evil.invalid'}})).status,400)
   assert.equal((await request(f.api,'/updates/install',{body:{expected_version:'v'+version}})).status,409)

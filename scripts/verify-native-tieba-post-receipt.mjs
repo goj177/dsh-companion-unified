@@ -26,6 +26,20 @@ try{
  }
  provider._saveState({verification_required:false,paused_until:0})
 
+ const oldBar=provider._bar,oldHttp=provider._http
+ mode='match'
+ for(const [requested,official,secondId,expected] of [['合成吧','合成','123','confirmed'],['正式吧','正式吧','123','confirmed'],['错吧','错','456','blocked']]){
+  provider._bar=async bar=>({forum_id:bar===requested?'123':secondId,official_name:official,threads:[]})
+  provider._http=async(url,options)=>{assert.equal(options.body.get('kw'),official);return oldHttp(url,options)}
+  const p=outbox.prepare({platform:'tieba',kind:'tieba.post',target:{bar:requested,title:'核验吧名'},body,approval:'authorized',idempotency_key:'forum-name:'+requested})
+  const lease=outbox.lease(p.action.id,{authorization:p.authorization,expected_digest:p.action.request_digest})
+  const before=writes
+  const result=await provider.submit(lease.action,{mark_network_started:()=>outbox.markNetworkStarted(p.action.id,lease.lease_token)})
+  assert.equal(result.outcome,expected,result.detail)
+  assert.equal(writes-before,expected==='confirmed'?1:0)
+ }
+ provider._bar=oldBar;provider._http=oldHttp
+
  const uid='200',portrait='tb.1.fixture'
  provider._profile=async value=>{assert.equal(value,portrait);return {uid,name:'合成吧友',portrait}}
  let realMention=true,mentionWrites=0
@@ -53,7 +67,8 @@ try{
  }
  assert.equal(mentionWrites,2)
  let intro='原签名',signatureWrites=0
- provider._selfData=async()=>({is_login:'1',id:me,intro,name_show:'原昵称',user_sex:2})
+ let profileOverride={}
+ provider._selfData=async()=>({is_login:true,id:me,intro,name_show:'原昵称',user_sex:2,...profileOverride})
  provider._http=async(url,options)=>{
   assert.match(url,/\/c\/c\/profile\/modify$/)
   assert.equal(options.body.get('nick_name'),'原昵称');assert.equal(options.body.get('sex'),'2')
@@ -61,12 +76,38 @@ try{
   intro=options.body.get('intro')
   return {response:{ok:true},text:'{"error_code":0}',bytes:Buffer.from('{"error_code":0}')}
  }
+ for(const login of [false,0,'0','false','true',[1],null,undefined]){
+  profileOverride={is_login:login}
+  await assert.rejects(()=>provider.updateSignature('我只改这句签名',{assertActive(){}}),/尚未提交。贴吧账号资料未确认登录/)
+ }
+ for(const [override,reason] of [[{id:'200'},/绑定账号不一致/],[{intro:null},/现有签名/],[{user_sex:null},/性别/],[{name_show:''},/昵称/]]){
+  profileOverride=override
+  await assert.rejects(()=>provider.updateSignature('我只改这句签名',{assertActive(){}}),reason)
+ }
+ for(const login of [1,'1',true]){
+  profileOverride={is_login:login}
+  assert.deepEqual(await provider.updateSignature(intro,{assertActive(){}}),{ok:true,status:'unchanged'})
+ }
+ assert.equal(signatureWrites,0)
+ assert.equal(provider.signatureAvailable(me),true)
  assert.deepEqual(await provider.updateSignature('我只改这句签名',{assertActive(){}}),{ok:true,status:'confirmed'})
  await assert.rejects(()=>provider.updateSignature('另一条签名',{assertActive(){}}),/更新间隔/)
  assert.equal(signatureWrites,1)
  store.putDocument({id:'settings',type:'settings',value:{enabled:true,memory:{enabled:true}}})
  const profileEvents=readTiebaAccountHistory({store,account_uid:me,args:{kind:'tieba.signature'},through_at:now})
  assert.deepEqual(profileEvents.items,[{kind:'tieba.signature',at:now,result:'confirmed',text:'我只改这句签名'}])
+ for(const [code,expected] of [[17,{ok:false,status:'rejected',server_code:17}],[0,{ok:false,status:'unknown'}]]){
+  provider._saveState({signature_attempt_at:0})
+  provider._http=async(_url,options)=>{
+   await options.onWrite()
+   signatureWrites++
+   return {bytes:Buffer.from(JSON.stringify({error_code:code}))}
+  }
+  assert.deepEqual(await provider.updateSignature('另一条签名',{assertActive(){}}),expected)
+  assert.equal(provider.signatureAvailable(me),false)
+ }
+ assert.equal(signatureWrites,3)
+ assert.deepEqual(readTiebaAccountHistory({store,account_uid:me,args:{kind:'tieba.signature'},through_at:now}).items,profileEvents.items)
  const legacyEvent={event_type:'log',source_type:'native_tieba',platform:'tieba',visibility:'owner',direction:'state',status:'confirmed',source_at:now-1000,recorded_at:now-1000,text:''}
  store.appendJournalEvent({...legacyEvent,event_key:'fixture:legacy-signature',metadata:{subtype:'profile_signature_updated',account_uid:me}})
  store.appendJournalEvent({...legacyEvent,event_key:'fixture:wrong-signature-hash',metadata:{subtype:'profile_signature_updated',account_uid:me,source:'server_state_read',signature:'不应使用的虚构签名',signature_sha256:'a'.repeat(64)}})

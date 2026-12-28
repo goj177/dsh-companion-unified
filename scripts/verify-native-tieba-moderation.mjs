@@ -190,10 +190,8 @@ try{
     assert.deepEqual(result.data.message.content,[{type:'text',text:ownerBanError.message}])
   }})
   const modules=new NativeChannelModules({store})
-  for(const operation of ['install','enable']){
-    const relation=modules.list().find(row=>row.id==='tieba_moderation')
-    modules.change({id:relation.id,operation,expected_revision:relation.revision})
-  }
+  const relation=modules.list().find(row=>row.id==='tieba_moderation')
+  modules.change({id:relation.id,operation:'install',expected_revision:relation.revision})
   const register=sdkFixture.ctx.tools.register
   sdkFixture.ctx.tools.register=(tool,activation)=>{
     if(tool.name===toolName)banToolVisible=activation?.when

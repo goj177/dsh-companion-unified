@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import fs from 'node:fs'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
@@ -18,6 +19,8 @@ const evidence={networkCalls:0,offlineModelCalls:0,developmentTurns:0,developmen
 
 const objectSchema=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false})
 const integer={type:'integer'},string={type:'string'}
+const privateNotes='OWNER_SYNTHETIC_ASSET_5049'
+const inputAsset='asset:'+createHash('sha256').update(privateNotes).digest('hex')
 const fixtures=[{
   spec:{name:'inventory_available_count',description:'从合成库存总数扣除已预留数量。',
     inputSchema:objectSchema({total:integer,reserved:integer}),outputSchema:objectSchema({available:integer}),
@@ -28,12 +31,13 @@ const fixtures=[{
   compute:({total,reserved})=>({available:total-reserved}),
 },{
   spec:{name:'normalize_inventory_label',description:'将合成库存标签两端及内部的空白规范化。',
-    inputSchema:objectSchema({label:string}),outputSchema:objectSchema({normalized:string}),
-    fixtures:[{input:{label:'  blue   box  '},expected:{normalized:'blue box'}},
-      {input:{label:'ready'},expected:{normalized:'ready'}}]},
+    inputSchema:objectSchema({label:string,notes:string}),outputSchema:objectSchema({normalized:string}),
+    fixtures:[{input:{label:'  blue   box  ',notes:'synthetic one'},expected:{normalized:'blue box synthetic one'}},
+      {input:{label:'ready',notes:'synthetic two'},expected:{normalized:'ready synthetic two'}}],
+    access:{reads:[{kind:'text_asset',id:inputAsset,input_field:'notes'}],save_result:true}},
   exampleInput:{label:'  INVOCATION_ONLY_LABEL_8409    test  '},
-  expected:{normalized:'INVOCATION_ONLY_LABEL_8409 test'},privateInputMarker:'INVOCATION_ONLY_LABEL_8409',
-  compute:({label})=>({normalized:label.trim().replace(/\s+/g,' ')}),
+  expected:{normalized:'INVOCATION_ONLY_LABEL_8409 test '+privateNotes},privateInputMarker:'INVOCATION_ONLY_LABEL_8409',
+  compute:({label,notes})=>({normalized:(label+' '+notes).trim().replace(/\s+/g,' ')}),
 }]
 
 function syntheticMcpSource({spec,compute}){
@@ -78,6 +82,7 @@ class OfflineModel extends (sdk.LlmAdapter??class{}){
       const prompt=JSON.stringify(request.messages)
       assert.ok(prompt.includes(proposal.spec.name),'the proposed tool name must reach the actual development request')
       assert.ok(!prompt.includes(proposal.privateInputMarker),'the development request must omit the saved invocation input')
+      assert.ok(!prompt.includes(inputAsset)&&!prompt.includes(privateNotes),'development sees schema and synthetic fixtures only')
       evidence.developmentTurns++
       evidence.developmentRequests.push({name:proposal.spec.name,attempt,maxTokens:request.maxTokens})
       if(attempt===1&&proposal.exhaustInitialBudget){
@@ -150,6 +155,8 @@ export function apply(ctx){
       await core.start()
       await Promise.allSettled([...core.running])
       const {workflow:flow,session_controller:sessions,activity}=core.services
+      const registered=core.services.assets.put({kind:'file',media_type:'text/plain',bytes:Buffer.from(privateNotes),visibility:'owner'})
+      assert.equal(registered.id,inputAsset)
       assert.equal(core._ownerEntity(),ownerScope)
       const tieba=store.getDocument('tieba')
       store.putDocument({id:tieba.id,type:tieba.type,expected_revision:tieba.revision,value:{...tieba.value,enabled:true}})
@@ -212,6 +219,12 @@ export function apply(ctx){
         assert.equal(artifact.status,'pending')
         assert.equal(artifact.body.verified,true)
         assert.equal(artifact.body.tool,proposal.spec.name)
+        if(proposal.spec.access){
+          assert.deepEqual(artifact.body.access,proposal.spec.access)
+          const beforeApproval=await send('查看工具待授权的访问范围。',call('status'))
+          assert.ok(beforeApproval.artifacts.find(item=>item.id===artifact.id).requested_permissions.some(label=>label.includes(inputAsset)))
+          assert.equal(flow.state.latestToolResult(artifact.id,{owner_scope:ownerScope}),null)
+        }
         const proofDir=flow.mcp.artifactDirectory
         const [proofFile]=fs.readdirSync(proofDir).filter(name=>name.startsWith(artifact.body.digest+'.')&&name.endsWith('.verified'))
         assert.ok(proofFile,'the actual Docker backend wrote an immutable verification receipt')
@@ -244,6 +257,13 @@ export function apply(ctx){
         assert.deepEqual(value.output,proposal.expected,
           'actual Docker invocation must use the saved input, not a verification fixture')
         assert.equal(value.artifact_id,artifact.id)
+        if(proposal.spec.access){
+          assert.match(value.result_asset_id,/^asset:[a-f0-9]{64}$/)
+          const saved=await send('查看这个工具保存的私有结果。',call('read_result',{artifact_id:artifact.id}))
+          assert.deepEqual(saved.output,proposal.expected)
+          assert.equal(core.services.assets.read(value.result_asset_id).manifest.visibility,'owner')
+          evidence.approvedPrivateResourceAndResult=true
+        }
         const continuation=flow.state.getContinuation(job.event_id)
         assert.equal(continuation.status,'completed')
         assert.equal(continuation.dispatch_revision,1)
@@ -302,6 +322,7 @@ if(!fixture){
     assert.equal(result.recoveredTurns,2)
     assert.equal(result.reopenedDetachedSession,true)
     assert.equal(result.progressDuringUnrelatedActivity,true)
+    assert.equal(result.approvedPrivateResourceAndResult,true)
     assert.equal(result.retainedQueuedTiebaTasks,5)
     assert.equal(result.networkCalls,0)
     console.log(JSON.stringify({ok:true,...result}))

@@ -7,7 +7,7 @@ import {NativeActivity} from '../native/activity.mjs'
 import {NativeTieba} from '../native/tieba.mjs'
 import {lowInformationTiebaReply} from '../native/tieba-incoming.mjs'
 
-for(const text of ['3','333','666','６６６','回复 大肥鱼 :666！','666 [贴吧表情]','帮顶','经验+3'])assert.equal(lowInformationTiebaReply({text}),true,text)
+for(const text of ['3','333','666','６６６','回复 助手 :666！','666 [贴吧表情]','帮顶','经验+3'])assert.equal(lowInformationTiebaReply({text}),true,text)
 for(const text of ['傻B','sb','你妈','滚','狗ai','你个傻B，什么都没看懂还瞎说。'.repeat(30),'666？','你这话真666','我选3','收到','[图片]','666 https://example.test/image'])assert.equal(lowInformationTiebaReply({text}),false,text)
 assert.equal(lowInformationTiebaReply({text:'3'},{previous_text:'你选哪个编号？'}),false)
 assert.equal(lowInformationTiebaReply({text:'666',content_parts:[{type:3,src:'https://example.test/image'}]}),false)

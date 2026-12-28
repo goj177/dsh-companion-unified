@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {EventEmitter} from 'node:events'
+import {createHash} from 'node:crypto'
 import {NativeWorkflow,nativeWorkflowOptions} from '../native/workflow.mjs'
 import {NativeWorkflowHost,WORKFLOW_SOURCE,WORKFLOW_WAKE} from '../native/workflow-host.mjs'
 import {readNativeWorkflowToolCatalog} from '../native/workflow-catalog.mjs'
@@ -513,6 +514,71 @@ try {
   assert.equal(flow.state.getTool(forged.job_id).status,'failed')
   assert.equal(flow.state.getTool(forged.job_id).result.status,'MCP 版本缺少有效测试回执')
   assert.ok(flow.state.listArtifacts({owner_scope:bodyId}).every(artifact=>!artifact.body.verified))
+
+  await flow.close()
+  const sourceId='asset:'+'b'.repeat(64),videoId='BV1ABC123456',query='合成曲目名称',resultFiles=new Map()
+  const withAccess={...textTool,inputSchema:{...textTool.inputSchema,
+    properties:{...textTool.inputSchema.properties,description:{type:'string',maxLength:20},notes:{type:'string',maxLength:20},search:{type:'string',maxLength:30}},
+    required:['label','description','notes','search']},fixtures:textTool.fixtures.map(item=>({...item,input:{...item.input,description:'合成简介',notes:'合成资料',search:'合成搜索'}})),
+    access:{reads:[{kind:'text_asset',id:sourceId,input_field:'notes'},{kind:'bilibili_video',id:videoId,input_field:'description'},
+      {kind:'bilibili_search',id:query,input_field:'search'}],save_result:true}}
+  let reads=0,calls=0
+  flow=setup(options,join(dir,'approved-resources.sqlite'),{...mcp,async verify({digest,spec}){
+    return {digest,tool:spec.name,fixtures:spec.fixtures.length,spec_digest:workflowToolSpecDigest(spec)}
+  },async call({input}){
+    calls++
+    if(!Object.hasOwn(input,'description'))return {label:input.label.trim()}
+    assert.deepEqual(input,{description:'已核验公开简介',label:' 真实验收 ',notes:'主人已授权的文本',search:'公开搜索结果'})
+    return {label:input.label.trim()}
+  }},{autoEnableOffline:()=>true,assets:{read(id){
+    if(resultFiles.has(id))return resultFiles.get(id)
+    reads++;assert.equal(id,sourceId)
+    return {kind:'source',media_type:'text/plain',manifest:{visibility:'owner'},bytes:Buffer.from('主人已授权的文本')}
+  },put(record){
+    assert.equal(record.visibility,'owner')
+    const id='asset:'+createHash('sha256').update(record.bytes).digest('hex')
+    resultFiles.set(id,record)
+    return {id}
+  }},readPublicResource:async({kind,id,assertCurrent})=>{
+    reads++;assertCurrent()
+    if(kind==='bilibili_search'){assert.equal(id,query);return '公开搜索结果'}
+    assert.equal(kind,'bilibili_video');assert.equal(id,videoId)
+    return '已核验公开简介'
+  }})
+  const permissionTask={...generatedInput,tool_spec:withAccess}
+  await assert.rejects(local(user('resource-path'),{...permissionTask,tool_spec:{...withAccess,access:{reads:[{kind:'text_asset',id:'/tmp/file',input_field:'notes'}]}}}),/契约/)
+  await assert.rejects(local(user('resource-input-override'),{...permissionTask,input:{...generatedInput.input,notes:'替换宿主来源'}}),/输入契约/)
+  const permissionBuild=await local(user('resource-scope'),permissionTask)
+  await flow.pulse()
+  const permissionArtifact=flow.state.getTool(permissionBuild.job_id).result.artifact_id
+  const permissionStatus=await local(user('resource-status'),{operation:'status'})
+  assert.equal(permissionStatus.offline_tools_authorized,true)
+  assert.deepEqual(permissionStatus.artifacts.find(item=>item.id===permissionArtifact).requested_permissions,[
+    '访客读取 B 站公开视频 '+videoId,'读取已登记文本素材 '+sourceId,'访客搜索 B 站公开视频，关键词 '+query,'将这次结果保存为仅主人可见的 JSON 素材',
+  ])
+  await assert.rejects(local(user('resource-no-approval'),{operation:'invoke',artifact_id:permissionArtifact}),/当前已核验版本/)
+  assert.equal(reads,0);assert.equal(calls,0);assert.equal(resultFiles.size,0)
+  await approve({artifactId:permissionArtifact})
+  await flow.pulse()
+  deliver(notices.at(-1))
+  const evaluated=await wakeExec({operation:'invoke',artifact_id:permissionArtifact})
+  assert.deepEqual(evaluated.output,{label:'真实验收'})
+  assert.equal(reads,3);assert.equal(calls,1);assert.equal(resultFiles.size,1)
+  finish()
+  assert.deepEqual((await local(user('read-private-result'),{operation:'read_result',artifact_id:permissionArtifact})).output,evaluated.output)
+  const resultCatalog=readNativeWorkflowToolCatalog({file:flow.file,ownerScope:bodyId,now:()=>now})
+  assert.equal(resultCatalog.find(tool=>tool.id===permissionArtifact).result_asset_id,evaluated.result_asset_id)
+  await assert.rejects(local({...user('foreign-private-result'),actor_entity_id:'different-owner'},{operation:'read_result',artifact_id:permissionArtifact}),/没有给主人保存过/)
+  const pure=await local(user('standing-pure-approval'),generatedInput)
+  await flow.pulse()
+  const pureArtifact=flow.state.getTool(pure.job_id).result.artifact_id
+  assert.equal(flow.state.getArtifact(pureArtifact,{owner_scope:bodyId}).status,'approved')
+  await flow.pulse()
+  assert.equal(notices.at(-1)?.event.id,pure.event_id)
+  deliver(notices.at(-1))
+  assert.deepEqual((await wakeExec({operation:'invoke',artifact_id:pureArtifact})).output,{label:'真实验收'})
+  assert.equal(reads,3);assert.equal(calls,2);assert.equal(resultFiles.size,1)
+  finish()
 
   await flow.close()
   idle=false

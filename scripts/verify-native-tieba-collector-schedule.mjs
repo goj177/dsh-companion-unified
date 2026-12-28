@@ -120,9 +120,9 @@ try{
   store.putDocument({id:lease.id,type:lease.type,expected_revision:displaced.revision,value:lease.value})
   const modules=new NativeChannelModules({store})
   const {revision}=modules.list().find(row=>row.id==='tieba')
-  modules.change({id:'tieba',operation:'disable',expected_revision:revision})
+  modules.change({id:'tieba',operation:'uninstall',expected_revision:revision})
   await tick()
-  assert.deepEqual([count('replies'),count('mentions')],[4,6],'a disabled channel module never starts its feeders')
+  assert.deepEqual([count('replies'),count('mentions')],[4,6],'an uninstalled channel module never starts its feeders')
 
   const order=[]
   const phase=name=>{

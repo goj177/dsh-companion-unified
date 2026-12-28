@@ -77,7 +77,7 @@ try{
   const snapshots=()=>api.handle({method:'GET',url:NATIVE_ADMIN_BASE+'/snapshot',headers:{host:'localhost:9876'},socket:{remoteAddress:'127.0.0.1'}},{writeHead(){},end(text){assert.equal(JSON.parse(text).updates.current_version,'3.4.12')}})
   const count=calls;await snapshots();await snapshots();assert.equal(calls,count,'snapshot and regular settings polling must not query GitHub')
   const denied=await request(api,'POST',{}, {origin:'https://example.invalid','sec-fetch-site':'cross-site'});assert.equal(denied.status,403);assert.equal(calls,count)
-  assert.equal((await request(api,'POST',{}, {},'10.0.0.2')).status,403);assert.equal(calls,count)
+  assert.equal((await request(api,'POST',{}, {},'192.0.2.2')).status,403);assert.equal(calls,count)
   assert.equal((await request(api,'POST',{url:'https://example.invalid'})).status,400);assert.equal(calls,count,'client cannot replace the fixed repository or API destination')
   assert.equal((await request(api,'GET')).status,405)
   assert.equal((await request(api,'POST')).status,200)

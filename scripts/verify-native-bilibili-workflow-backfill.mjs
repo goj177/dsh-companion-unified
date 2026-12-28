@@ -64,10 +64,8 @@ try{
   let activity=reopen({create:true})
   initNativeDefaults(store,{now:at})
   const modules=new NativeChannelModules({store})
-  for(const operation of ['install','enable']){
-    const current=modules.list().find(module=>module.id==='bilibili')
-    modules.change({id:current.id,operation,expected_revision:current.revision})
-  }
+  const current=modules.list().find(module=>module.id==='bilibili')
+  modules.change({id:current.id,operation:'install',expected_revision:current.revision})
   store.upsertPlatformIdentity({namespace:'bilibili',platform_uid:accountId,entity_id:'account-bilibili',role:'account',display_name:'合成账号'})
   const settings=store.getDocument('bilibili')
   store.putDocument({id:settings.id,type:settings.type,expected_revision:settings.revision,value:{...settings.value,credential_ref:'fictional',
