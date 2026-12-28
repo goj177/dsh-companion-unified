@@ -14,14 +14,6 @@ export function semanticMessageText(value,{platform,conversation_id}={}){
   return value.replace(/^\s*回复[ \t]+[^:：\r\n]{1,160}[:：][ \t]*/u,'').replace(/\[(?:图片|贴吧图片|贴吧表情)\]/gu,' ').trim()
 }
 
-function fragment(value,max,tail=false){
-  const units=[...graphemes.segment(value)].map(part=>part.segment),chosen=[];let length=0
-  if(tail)units.reverse()
-  for(const unit of units){if(length+unit.length>max)break;chosen.push(unit);length+=unit.length}
-  if(tail)chosen.reverse()
-  return chosen.join('').trim()
-}
-
 /** This changes only the optional search index, never source text or authority.
  * Invalid host hints are skipped; clipped UTF-16 from a producer is repaired in
  * the derived index and grapheme boundaries are preserved. */
@@ -32,6 +24,9 @@ export function automaticMemoryQuery(value){
   // A small tail fragment usually contains the current question. Put it first
   // so the search engine's finite term budget cannot spend itself on a long
   // introduction before reaching that question.
-  const tail=fragment(clean,48,true),head=fragment(clean,48)
+  const segments=graphemes.segment(clean),tailOffset=clean.length-48
+  const firstTail=segments.containing(tailOffset),lastHead=segments.containing(48)
+  const tail=clean.slice(firstTail.index===tailOffset?tailOffset:firstTail.index+firstTail.segment.length).trim()
+  const head=clean.slice(0,lastHead.index).trim()
   return [...new Set([tail,head].filter(Boolean))].join(' ')
 }

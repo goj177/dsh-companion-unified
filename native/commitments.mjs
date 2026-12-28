@@ -6,6 +6,8 @@ import { shanghaiTime } from '../policy.mjs'
 import { validateNativeCommitmentTarget, verifyNativeCommitmentProof, verifyNativeCommitmentBlockedProof } from './commitment-proof.mjs'
 
 const SOURCE = 'native_commitments'
+const REMINDER_SOURCE = 'native_commitment_reminders'
+const reminderKey = (record, revision, status) => `${record.id}:reminder:${revision}:${status}`
 const JOURNAL_CONVERSATION = 'companion-commitments'
 const DAY = 86400000
 const STATES = ['pending', 'blocked', 'completed', 'cancelled']
@@ -64,12 +66,29 @@ function validateDue(quote, due_at, now) {
 
 export function validateNativeCommitmentInput(input, now = Date.now()) {
   fields(input, ['quote', 'due_at', 'target'], '承诺参数')
+  return { ...validateCommitmentTiming(input, now), target: validateNativeCommitmentTarget(input.target) }
+}
+
+function validateCommitmentTiming(input, now) {
   const quote = rawText(input.quote, '承诺原句', 500, true).trim()
-  if (/[\0\r\n]/u.test(quote) || !ownPromise(quote) || redactText(quote) !== quote) throw new Error('请使用大肥鱼自己明确答应做事的完整原句')
+  if (/[\0\r\n]/u.test(quote) || !ownPromise(quote) || redactText(quote) !== quote) throw new Error('请使用助手自己明确答应做事的完整原句')
   const due_at = input.due_at == null ? null : integer(input.due_at, '承诺到期时间', 1)
   if (due_at !== null) validateDue(quote, due_at, now)
-  return { quote, due_at, target: validateNativeCommitmentTarget(input.target) }
+  return { quote, due_at }
 }
+
+function deliveredPromise(source, context, now){
+  fields(source,['kind','source_message_id','reply_message_id','text','source_at'],'后端已交付承诺来源')
+  const source_message_id=rawText(source.source_message_id,'主人消息标识',512,true)
+  const reply_message_id=rawText(source.reply_message_id,'最终回复标识',512,true)
+  if(source.kind!=='owner_reply'||context.source_scope!=='user:'+source_message_id||source_message_id===reply_message_id||
+    /[\0\r\n]/u.test(source_message_id+reply_message_id))throw new Error('承诺需要当前主人消息及实际交付的最终回复')
+  return {kind:source.kind,session_id:context.session_id,source_message_id,reply_message_id,source_at:integer(source.source_at,'实际交付时间',1,now)}
+}
+
+const revisionKey=(id,revision)=>`${id}:reschedule:${revision}`
+const effectiveRecord=(original,rescheduled,changed)=>({...original,...rescheduled,...changed,
+  updated_at:Math.max(original.updated_at,rescheduled?.updated_at??0,changed?.updated_at??0)})
 
 function compatibleProof(candidate, earlier) {
   return candidate?.action_id && candidate.action_id === earlier?.action_id || candidate?.watch_id && candidate.watch_id === earlier?.watch_id
@@ -77,11 +96,11 @@ function compatibleProof(candidate, earlier) {
 
 /** Owner-only persistence for commitments that were actually delivered in the home workspace. */
 export class NativeCommitments {
-  constructor({ store, home_workspace_id, now = store?.now } = {}) {
+  constructor({ store, home_workspace_id, now = store?.now, canSchedule = () => false } = {}) {
     if (!(store instanceof NativeStore) || typeof home_workspace_id !== 'string' || !home_workspace_id || typeof now !== 'function') {
       throw new Error('承诺记录需要本机原生资料和欧鲸鲸的家工作区')
     }
-    Object.assign(this, { store, home_workspace_id, now })
+    Object.assign(this, { store, home_workspace_id, now, canSchedule })
   }
 
   _authorize(context) {
@@ -106,13 +125,15 @@ export class NativeCommitments {
     const record = JSON.parse(opening.metadata_json)
     if (record.workspace_id !== context.workspace_id || record.owner_entity_id !== context.actor_entity_id) throw new Error('找不到这条承诺')
     const state = ['completed', 'cancelled', 'blocked'].map(status => this._event(key(status, id))).find(Boolean)
-    return state ? { ...record, ...JSON.parse(state.metadata_json) } : record
+    const current = this.store.db.prepare('SELECT metadata_json FROM journal_events WHERE source_type=? AND event_key GLOB ? ORDER BY rowid DESC LIMIT 1').get(SOURCE,revisionKey(id,'*'))
+    return effectiveRecord(record,JSON.parse(current?.metadata_json??'null'),JSON.parse(state?.metadata_json??'null'))
   }
 
   _project(record, now = this.now()) {
     const { id, quote, target, created_at, due_at, status, source, updated_at, proof } = record
-    return { id, quote, target, created_at, due_at, status, source, updated_at,
-      is_due: ['pending', 'blocked'].includes(status) && due_at !== null && due_at <= now, ...(proof ? { proof } : {}) }
+    return { id, quote, target, created_at, due_at, status, source, updated_at,revision:record.revision??0,
+      is_due: ['pending', 'blocked'].includes(status) && due_at !== null && due_at <= now, ...(proof ? { proof } : {}),
+      ...(record.timing_source?{timing_source:record.timing_source,timing_quote:record.timing_quote}:{}) }
   }
 
   _append(eventKey, record, at) {
@@ -121,15 +142,40 @@ export class NativeCommitments {
       visibility: 'owner', text: '', source_type: SOURCE, source_at: at, metadata: record })
   }
 
+  _requestReminder(record,at){
+    const event_key=reminderKey(record,record.revision??0,record.status)
+    this.store.appendJournalEvent({event_key,event_type:'log',platform:'harness',conversation_id:JOURNAL_CONVERSATION,
+      direction:'internal',status:'recorded',visibility:'owner',text:'',source_type:REMINDER_SOURCE,source_at:at,
+      metadata:{id:record.id,owner_scope:record.owner_entity_id}})
+  }
+
+  reminderCandidates({limit=8,after=0}={}){
+    const rows=this.store.db.prepare(`SELECT event_key,metadata_json,rowid AS sequence FROM journal_events j
+      WHERE j.source_type=? AND j.event_key GLOB 'commitment:*:reminder:*' AND j.rowid>?
+      AND NOT EXISTS (SELECT 1 FROM journal_events ack WHERE ack.event_key='synced:'||j.event_key AND ack.source_type=j.source_type)
+      ORDER BY j.rowid LIMIT ?`).all(REMINDER_SOURCE,after,limit)
+    return rows.map(row=>({key:row.event_key,sequence:row.sequence,...JSON.parse(row.metadata_json)}))
+  }
+
+  reminderRecord(id,owner_scope){
+    try{
+      const record=this._get(id,{workspace_id:this.home_workspace_id,actor_entity_id:owner_scope})
+      const owner=this.store.getPlatformIdentity('harness','local-owner')
+      if(owner?.role!=='owner'||owner.entity_id!==owner_scope)return null
+      return {id,owner_scope,session_id:record.source.session_id,revision:record.revision??0,requested:record.reminder_requested===true,
+        quote:record.timing_quote??record.quote,due_at:record.due_at,status:record.status}
+    }catch{return null}
+  }
+
+  finishReminderSync(intent){
+    this.store.appendJournalEvent({event_key:'synced:'+intent.key,event_type:'log',platform:'harness',conversation_id:JOURNAL_CONVERSATION,
+      direction:'internal',status:'recorded',visibility:'owner',text:'',source_type:REMINDER_SOURCE,source_at:this.now(),metadata:{}})
+  }
+
   record(input, source, context = {}) {
     this._authorize(context)
     const now = integer(this.now(), '承诺时钟', 1)
-    fields(source, ['kind', 'source_message_id', 'reply_message_id', 'text', 'source_at'], '后端已交付承诺来源')
-    const source_message_id = rawText(source.source_message_id, '主人消息标识', 512, true)
-    const reply_message_id = rawText(source.reply_message_id, '最终回复标识', 512, true)
-    if (source.kind !== 'owner_reply' || context.source_scope !== 'user:' + source_message_id || source_message_id === reply_message_id ||
-        /[\0\r\n]/u.test(source_message_id + reply_message_id)) throw new Error('承诺需要当前主人消息及实际交付的最终回复')
-    const source_at = integer(source.source_at, '实际交付时间', 1, now)
+    const delivered=deliveredPromise(source,context,now),{source_at,source_message_id}=delivered
     const { quote, due_at, target } = validateNativeCommitmentInput(input, source_at)
     const text = rawText(source.text, '最终回复原文', 256000, true)
     if (!containsOwnPromise(text, quote)) throw new Error('最终回复中没有实际作出这条承诺')
@@ -138,14 +184,48 @@ export class NativeCommitments {
       const existing = this._event(key('pending', id))
       if (existing) {
         const previous = this._get(id, context)
-        if (previous.due_at !== due_at || JSON.stringify(previous.target) !== JSON.stringify(target)) throw new Error('同一回复的这句承诺已有记录，原约定保留')
+        const original=JSON.parse(existing.metadata_json)
+        if (original.due_at !== due_at || JSON.stringify(original.target) !== JSON.stringify(target)) throw new Error('同一回复的这句承诺已有记录，原约定保留')
         return { ...this._project(previous, now), duplicate: true }
       }
       const record = { id, quote, due_at, target, workspace_id: context.workspace_id, owner_entity_id: context.actor_entity_id,
-        status: 'pending', created_at: source_at, updated_at: source_at, source: { kind: source.kind, session_id: context.session_id,
-          source_message_id, reply_message_id, source_at } }
+        status: 'pending', created_at: source_at, updated_at: source_at, source: delivered }
+      if(due_at!==null&&due_at>now&&this.canSchedule())record.reminder_requested=true
       this._append(key('pending', id), record, source_at)
+      if(record.reminder_requested)this._requestReminder(record,source_at)
       return this._project(record, now)
+    })
+  }
+
+  prepareReschedule(input,context){
+    this._authorize(context)
+    fields(input,['id','expected_revision','quote','due_at'],'承诺改期')
+    if(!Object.hasOwn(input,'due_at'))throw new Error('请填写新的到期时间，或明确改为未定时间')
+    const {id,expected_revision}=input,record=this._get(id,context)
+    if(!['pending','blocked'].includes(record.status)||integer(expected_revision,'约定版本',0)!==(record.revision??0))
+      throw new Error('约定已变更，请查询当前版本')
+    const timing=validateCommitmentTiming(input,this.now())
+    if(timing.due_at!==null&&timing.due_at<=this.now())throw new Error('改期时间必须在当前时间之后')
+    return {id,expected_revision,...timing}
+  }
+
+  reschedule(input,source,context){
+    this._authorize(context)
+    const now=integer(this.now(),'承诺时钟',1),delivered=deliveredPromise(source,context,now)
+    const timing=validateCommitmentTiming(input,delivered.source_at)
+    if(!containsOwnPromise(rawText(source.text,'最终回复原文',256000,true),timing.quote))throw new Error('最终回复中没有实际作出改期约定')
+    return this.store.transaction(()=>{
+      const current=this._get(input.id,context)
+      if(current.revision===input.expected_revision+1&&current.timing_source?.session_id===delivered.session_id&&
+        current.timing_source.reply_message_id===delivered.reply_message_id&&current.timing_source.source_message_id===delivered.source_message_id&&
+        current.timing_quote===timing.quote&&current.due_at===timing.due_at)return {...this._project(current,now),duplicate:true}
+      this.prepareReschedule(input,context)
+      const revision=input.expected_revision+1,changed={revision,due_at:timing.due_at,timing_quote:timing.quote,timing_source:delivered,updated_at:delivered.source_at}
+      const wanted=timing.due_at!==null&&timing.due_at>now&&this.canSchedule()
+      if(current.reminder_requested||wanted)changed.reminder_requested=wanted
+      this._append(revisionKey(input.id,revision),changed,delivered.source_at)
+      if(current.reminder_requested||wanted)this._requestReminder({...current,...changed},delivered.source_at)
+      return this._project({...current,...changed},now)
     })
   }
 
@@ -156,16 +236,18 @@ export class NativeCommitments {
     if (!['open', 'all', ...STATES].includes(status)) throw new Error('承诺状态无效')
     const limit = integer(input.limit ?? 20, '承诺查询数量', 1, 100)
     const dueBefore = input.due_before == null ? null : integer(input.due_before, '查询到期时间', 1)
-    const sql = `SELECT p.metadata_json AS opened,COALESCE(done.metadata_json,cancelled.metadata_json,blocked.metadata_json) AS changed
+    const sql = `SELECT p.metadata_json AS opened,timing.metadata_json AS rescheduled,COALESCE(done.metadata_json,cancelled.metadata_json,blocked.metadata_json) AS changed
       FROM journal_events p INDEXED BY idx_journal_context_time
       LEFT JOIN journal_events done ON done.event_key=json_extract(p.metadata_json,'$.id')||':completed' AND done.source_type=p.source_type
       LEFT JOIN journal_events cancelled ON cancelled.event_key=json_extract(p.metadata_json,'$.id')||':cancelled' AND cancelled.source_type=p.source_type
       LEFT JOIN journal_events blocked ON blocked.event_key=json_extract(p.metadata_json,'$.id')||':blocked' AND blocked.source_type=p.source_type
+      LEFT JOIN journal_events timing ON timing.rowid=(SELECT r.rowid FROM journal_events r WHERE r.source_type=p.source_type
+        AND r.event_key GLOB json_extract(p.metadata_json,'$.id') || ':reschedule:*' ORDER BY r.rowid DESC LIMIT 1)
       WHERE p.platform='harness' AND p.conversation_id=? AND p.event_type='log' AND p.status='recorded'
       AND p.source_type=? AND json_extract(p.metadata_json,'$.status')='pending'
       AND json_extract(p.metadata_json,'$.workspace_id')=? AND json_extract(p.metadata_json,'$.owner_entity_id')=?`
     const statuses = status === 'open' ? ['pending', 'blocked'] : status === 'all' ? STATES : [status]
-    const due = `json_extract(p.metadata_json,'$.due_at')`
+    const due = `CASE WHEN timing.rowid IS NULL THEN json_extract(p.metadata_json,'$.due_at') ELSE json_extract(timing.metadata_json,'$.due_at') END`
     const rows = this.store.db.prepare(`${sql}
       AND COALESCE(json_extract(done.metadata_json,'$.status'),json_extract(cancelled.metadata_json,'$.status'),
         json_extract(blocked.metadata_json,'$.status'),'pending') IN (${statuses.map(() => '?').join(',')})
@@ -173,7 +255,7 @@ export class NativeCommitments {
       ORDER BY ${due} IS NULL,${due},p.source_at DESC,p.event_key LIMIT ?`).all(JOURNAL_CONVERSATION, SOURCE, context.workspace_id,
       context.actor_entity_id, ...statuses, ...(dueBefore === null ? [] : [dueBefore]), limit)
     const now = this.now()
-    return { items: rows.map(row => this._project({ ...JSON.parse(row.opened), ...JSON.parse(row.changed ?? '{}') }, now)) }
+    return { items: rows.map(row => this._project(effectiveRecord(JSON.parse(row.opened),JSON.parse(row.rescheduled??'null'),JSON.parse(row.changed??'null')), now)) }
   }
 
   _transition(input, context, status, verify) {
@@ -191,6 +273,7 @@ export class NativeCommitments {
       const proof = verify?.({ store: this.store, commitment, proof: input.proof, now })
       const transition = { status, updated_at: now, proof: proof ?? null }
       this._append(key(status, commitment.id), transition, now)
+      if(commitment.reminder_requested&&status!=='blocked')this._requestReminder({...commitment,...transition},now)
       return this._project({ ...commitment, ...transition }, now)
     })
   }

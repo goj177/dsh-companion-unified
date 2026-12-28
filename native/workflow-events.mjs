@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {isPlainObject} from './contracts.mjs'
+import {verifiedOwnTiebaTopicAnchor} from './social-participation.mjs'
 
 const activityId=/^activity:[a-f0-9]{64}$/
 const platformId=/^[1-9]\d{0,99}$/
@@ -54,6 +55,13 @@ function verifiedTiebaRecipient(source){
   }
 }
 
+function privateAccount(row,accountId){
+  if(!uid(accountId))return null
+  const frozen=row.metadata.private_account_uid
+  if(frozen!==undefined&&frozen!==accountId)return null
+  return {account_uid:accountId,reply_to_uid:accountId,...(frozen===accountId?{account_verification:'private_inbox'}:{})}
+}
+
 function mentionUids(value){return Array.isArray(value)?[...new Set(value.filter(uid))].slice(0,100):[]}
 
 function publicRecipients(source){
@@ -61,14 +69,35 @@ function publicRecipients(source){
   return {...(uid(source.reply_to_uid)?{reply_to_uid:source.reply_to_uid}:{}),...(mentioned_uids.length?{mentioned_uids}:{})}
 }
 
+function tiebaReplyContext(context,target,account_uid){
+  const source=context.source_context
+  if(source.address_kind!=='unknown'||source.addressed_to_self!==false||source.recipient_verification!=='none'||
+    source.reply_to_uid||source.mentioned_self!==false||!Array.isArray(source.mentioned_uids)||source.mentioned_uids.length||
+    source.has_unresolved_text_mentions!==false||target.actor_uid===account_uid)return null
+  const {thread_id,post_id,sub_reply_id,source_message_id,actor_uid,conversation_id}=target
+  if(!sub_reply_id){
+    if(context.thread_context?.thread_id!==thread_id)return null
+    const source_id=verifiedOwnTiebaTopicAnchor(context,{account_uid,actor_uid,conversation_id},source_message_id)
+    return source_id?{kind:'own_topic',source_id}:null
+  }
+  const records=context.quoted_context?.records
+  if(source.notification_relation!=='own_parent'||source.parent_author_uid!==account_uid||!Array.isArray(records))return null
+  // For nested comments the model will still have to cite this exact parent
+  // when it records a reply decision. This anchor alone grants no send.
+  const parent=records.find(row=>row?.source_id===post_id&&row.thread_id===thread_id&&row.author_uid===account_uid&&
+    row.verification==='server_read'&&row.parent_post_id===undefined&&typeof row.text==='string'&&row.text.trim())
+  return parent?{kind:'own_parent',source_id:post_id}:null
+}
+
 function tiebaIncoming(row,{accountId,evidence}){
   const target=row.target
   const {actor_uid,conversation_id,channel,source_message_id}=target
   if(!uid(source_message_id))return null
   if(channel==='dm'){
-    if(!uid(accountId) || target.recipient_uid!==actor_uid || conversation_id!==`dm:${actor_uid}` ||
+    const account=privateAccount(row,accountId)
+    if(!account || target.recipient_uid!==actor_uid || conversation_id!==`dm:${actor_uid}` ||
       !evidenceMatches(row,evidence,actor_uid,conversation_id,`dm:${source_message_id}`,'conversation'))return null
-    return {account_uid:accountId,reply_to_uid:accountId,source_message_id,visibility:'conversation',addressed_to_self:true,target:{channel,recipient_uid:actor_uid}}
+    return {...account,source_message_id,visibility:'conversation',addressed_to_self:true,target:{channel,recipient_uid:actor_uid}}
   }
   const {thread_id,post_id,sub_reply_id}=target
   if(channel!=='comment' || !uid(thread_id) || !uid(post_id) || conversation_id!==`thread:${thread_id}:${post_id}` ||
@@ -80,7 +109,8 @@ function tiebaIncoming(row,{accountId,evidence}){
   const isTopic=!sub_reply_id && context.thread_context?.thread_id===thread_id && topic?.verification==='server_read' &&
     topic.floor===1 && topic.thread_id===thread_id &&
     topic.source_id===post_id && topic.author_uid===actor_uid
-  return {account_uid,source_message_id,visibility:'public',addressed_to_self:verifiedTiebaRecipient(source),...publicRecipients(source),target:{channel,thread_id,post_id,
+  const addressed_to_self=verifiedTiebaRecipient(source),reply_context=addressed_to_self||isTopic?null:tiebaReplyContext(context,target,account_uid)
+  return {account_uid,source_message_id,visibility:'public',addressed_to_self,...publicRecipients(source),...(reply_context?{reply_context}:{}),target:{channel,thread_id,post_id,
     location:sub_reply_id?'sub_reply':isTopic?'topic':'floor',...(sub_reply_id?{sub_reply_id}:{})}}
 }
 
@@ -89,10 +119,11 @@ function bilibiliIncoming(row,{accountId,evidence}){
   const {actor_uid,conversation_id}=target
   if(target.channel==='dm'){
     const message=evidence?.source_message_id,source_message_id=typeof message==='string' && message.startsWith('dm:') ? message.slice(3) : ''
-    if(!uid(accountId) || !(uid(source_message_id) || /^sequence:\d{1,100}$/.test(source_message_id)) ||
+    const account=privateAccount(row,accountId)
+    if(!account || !(uid(source_message_id) || /^sequence:\d{1,100}$/.test(source_message_id)) ||
       target.recipient_uid!==actor_uid || conversation_id!==`dm:${actor_uid}` ||
       !evidenceMatches(row,evidence,actor_uid,conversation_id,message,'conversation'))return null
-    return {account_uid:accountId,reply_to_uid:accountId,source_message_id,visibility:'conversation',addressed_to_self:true,target:{channel:'dm',recipient_uid:actor_uid}}
+    return {...account,source_message_id,visibility:'conversation',addressed_to_self:true,target:{channel:'dm',recipient_uid:actor_uid}}
   }
   const context=publicContext(row),account_uid=publicAccount(row,context,accountId)
   if(!account_uid)return null
@@ -174,6 +205,15 @@ export function workflowAutonomousEvent(row,{sessionId,accountId,batchId}={}){
     activity_kind:kind,trigger,target:{channel:explore?'explore':'chat'}}
 }
 
+export function isTiebaWorkflowReplySource(event){
+  const target=event?.target,context=event?.reply_context
+  if(event?.visibility!=='public'||target?.channel!=='comment')return false
+  if(event.addressed_to_self===true)return true
+  if(event.addressed_to_self!==false||!uid(context?.source_id))return false
+  if(context.kind==='own_topic')return target.location==='floor'&&target.sub_reply_id==null&&context.source_id!==target.post_id
+  return context.kind==='own_parent'&&target.location==='sub_reply'&&uid(target.sub_reply_id)&&context.source_id===target.post_id
+}
+
 /** Fail closed and keep the original worker in charge of any ambiguous row. */
 export function workflowCanaryEligible(row,{enabledAt,threadId,allThreads=false,accountId,evidence}={}){
   const sourceThread=row?.target?.thread_id
@@ -183,7 +223,7 @@ export function workflowCanaryEligible(row,{enabledAt,threadId,allThreads=false,
     row.no_publication===true || row.metadata?.no_publication===true || row.target?.no_publication===true ||
     !isPlainObject(row.target) || !isPlainObject(row.metadata) || !evidence)return false
   const incoming=incomingActivity(row,{accountId,evidence})
-  return incoming?.visibility==='public' && incoming.addressed_to_self && incoming.source_at>=enabledAt
+  return isTiebaWorkflowReplySource(incoming)&&incoming.source_at>=enabledAt
 }
 
 /** Local requests and wakes pass only durable references. Keep original text in its host store. */

@@ -22,8 +22,22 @@ export function tiebaRelationship(store,{account_uid,actor_uid,before_at}){
   if(!row||row.attitude==='neutral'||row.source_at>=before_at)return null
   return {attitude:row.attitude,reason:row.reason,source_at:row.source_at}
 }
-export const TIEBA_ADDRESSEE_GUIDE='先结合原文、主楼、父楼、引用和同楼前后文判断这句话实际在跟谁说：addressee=self/other/general/unclear（本人/他人/泛讨论/不明）。如果已核验是你开的主题帖，独立楼层按内容明确在问或回应楼主，就可以选reply和self，无需对方另外@你或引用你。楼中楼明确接着你作为父楼作者的话说，可以用已核验的父楼source_id作为context_source_id。实际@了你且正文也确实在对你讲话，可以正常接话。泛讨论、灌水、他人之间的对话仍可以跳过。其他没有已核验收件UID的通知，选reply时须填context_source_id，引用本次线索中你自己那条被接续的已核验发言。'
+export const TIEBA_ADDRESSEE_GUIDE='结合原文、主楼、父楼和引用判断实际谈话对象，填写addressee（self本人、other他人、general泛讨论、unclear不明）。来信带verified_own_topic_source_id时，这条独立楼所在的主楼已核验是你发的。正文在问楼主关于本帖的问题或明确回应楼主，就选self；想接话就选reply。这个场景可以没有@、引用或context_source_id，addressed_to_self=false只表示没有核验到直接收件坐标。其他没有已核验收件UID的来信，选reply时须用context_source_id指向本轮线索中被接续的本人发言（如已核验的本人父楼）。实际@了你且正文在和你说话，可以接话。泛讨论、灌水、他人之间的对话或自己不想接的话都可以跳过。'
 const recipientProof=new Set(['explicit_reply_uid','verified_sub_reply_quote','verified_post_quote','structured_mention_uid'])
+export function verifiedOwnTiebaTopicAnchor(envelope,{account_uid,actor_uid,conversation_id},source_message_id){
+  if(!numeric(account_uid)||!numeric(actor_uid)||account_uid===actor_uid||typeof conversation_id!=='string')return null
+  const [kind,thread_id,post_id]=conversation_id.split(':')
+  const current=messageId(source_message_id)
+  const source=envelope?.source_context,topic=envelope?.thread_context?.topic
+  // The verified topic supplies the anchor. The model still decides whom the comment addresses.
+  if(kind==='thread'&&numeric(thread_id)&&numeric(post_id)&&post_id===current&&source?.address_kind!=='third_party'&&
+    source?.source_kind==='topic_comment'&&source.notification_relation==='own_topic'&&
+    source.account_self_uid===account_uid&&source.topic_author_uid===account_uid&&source.current_speaker_uid===actor_uid&&
+    !source.reply_to_uid&&source.mentioned_uids?.length===0&&source.has_unresolved_text_mentions===false&&
+    topic?.verification==='server_read'&&topic.floor===1&&topic.thread_id===thread_id&&topic.author_uid===account_uid&&
+    numeric(topic.source_id)&&topic.source_id!==current)return topic.source_id
+  return null
+}
 function checkReplyAddressee(input,meta,scope,source_message_id){
   let envelope;try{envelope=json(meta.public_context)}catch{}
   const source=envelope?.source_context
@@ -31,15 +45,7 @@ function checkReplyAddressee(input,meta,scope,source_message_id){
   if(source?.account_self_uid===scope.account_uid&&source.current_speaker_uid===scope.actor_uid&&
     recipientProof.has(source.recipient_verification)&&source.mentioned_self===true&&source.mentioned_uids?.includes(scope.account_uid))return
   if(source?.address_kind==='account_self'&&recipientProof.has(source.recipient_verification)&&source.reply_to_uid===scope.account_uid)return
-  const [,thread_id,post_id]=scope.conversation_id.split(':')
-  const topic=envelope?.thread_context?.topic
-  // The model still chooses the addressee. Only a distinct top-level comment
-  // on the verified account's own topic can use the topic as the reply anchor.
-  if(source?.source_kind==='topic_comment'&&source.notification_relation==='own_topic'&&post_id===source_message_id&&
-    source.account_self_uid===scope.account_uid&&source.topic_author_uid===scope.account_uid&&source.current_speaker_uid===scope.actor_uid&&
-    !source.reply_to_uid&&source.mentioned_uids?.length===0&&source.has_unresolved_text_mentions===false&&
-    topic?.verification==='server_read'&&topic.floor===1&&topic.thread_id===thread_id&&topic.author_uid===scope.account_uid&&
-    numeric(topic.source_id)&&topic.source_id!==source_message_id)return
+  if(verifiedOwnTiebaTopicAnchor(envelope,scope,source_message_id))return
   const records=[...(envelope?.quoted_context?.records??[]),...(envelope?.nearby_context?.records??[])]
   if(!input.context_source_id||input.context_source_id===source_message_id||!records.some(row=>row.source_id===input.context_source_id&&row.author_uid===scope.account_uid&&['server_read','confirmed_local_receipt'].includes(row.verification)&&typeof row.text==='string'&&row.text.trim()))throw Error('仅收到楼层通知，回复需引用本次线索中一条与你实际接续的已核验发言；指向不明请选择skip')
 }

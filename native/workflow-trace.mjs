@@ -4,6 +4,7 @@ import {NativeOutbox} from './outbox.mjs'
 import {isCompletedShareIntent} from './sharing.mjs'
 import {LOCAL_WORKFLOW_INPUT,LOCAL_WORKFLOW_RESULT,projectLocalWorkflowStatus} from './workflow-local-observation.mjs'
 import {isWorkflowTurnStatus,NATIVE_WORKFLOW_APPLICATION_ID,NATIVE_WORKFLOW_SCHEMA_VERSION,WORKFLOW_CONTINUATION_TURN_RESULT} from './workflow-store.mjs'
+import {isTiebaWorkflowReplySource} from './workflow-events.mjs'
 
 const channels=new Set(['qq','tieba','bilibili'])
 const scopes=new Set(['public','conversation','owner'])
@@ -32,8 +33,11 @@ function summarizeAction(outbox,store,link){
     receipt.server_id.trim()&&!/^(?:0|-1|null|undefined)$/i.test(receipt.server_id)
   const share=action.status==='completed'&&isCompletedShareIntent(store,action)
   const status=accepted||share?'confirmed':action.status==='confirmed'||!statuses.has(action.status)?'unknown':action.status
+  const visibility=accepted&&isPublicAction(action)
+    ?(receipt.visible===true?'public':receipt.visible===false&&action.platform!=='tieba'?'not_public':'pending')
+    :'not_applicable'
   return {kind:action.kind,status,at:timestamp(status==='confirmed'?action.confirmed_at??action.updated_at:action.updated_at),
-    visibility:accepted&&isPublicAction(action)?receipt.visible===true?'public':'pending':'not_applicable'}
+    visibility}
 }
 
 // Pre-association releases already bind a Tieba inbox decision to its native
@@ -54,7 +58,7 @@ function oldTiebaActions(store,coordinates,data){
 
 function endedTiebaReply(findOriginal,envelope,decision){
   const {target,original_task_id,source_evidence_id}=envelope
-  if(envelope.visibility!=='public'||envelope.addressed_to_self!==true||target?.channel!=='comment'||
+  if(!isTiebaWorkflowReplySource(envelope)||
     typeof original_task_id!=='string'||!originalActivityId.test(original_task_id)||typeof source_evidence_id!=='string'||!source_evidence_id||
     decision?.addressee!=='self'||typeof decision.task_id!=='string'||!decision.task_id||
     ![target.thread_id,target.post_id].every(value=>typeof value==='string'&&platformId.test(value))||

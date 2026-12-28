@@ -5,6 +5,7 @@ export class TiebaContentError extends Error{
 
 export const TIEBA_EMOTICON_READ_PLACEHOLDER='[贴吧表情]'
 export const TIEBA_EMOTE_CHOICE_GUIDE='【表情选择】看自己这一次想表达什么，再决定要不要发、发哪个表情或表情包。不发也可以。历史回帖、引文和参考例句里的表情只用于理解语境，不沿用成习惯或签名。资料里的[贴吧表情]只是标记。'
+export const TIEBA_REPLY_BODY_GUIDE='body 只写吧友实际看到的回复。楼层坐标、图片素材编号和工具参数放在 target，不要复制到 body。只发图片或原生表情时，body 可留空。'
 const protectedRanges=text=>[...text.matchAll(/```[\s\S]*?(?:```|$)|`[^`\r\n]*`|https?:\/\/[^\s<>"'`]+/g)].map(match=>[match.index,match.index+match[0].length])
 
 /** Reduce stylistic cues in model-only excerpts of previously sent replies. */
@@ -95,8 +96,21 @@ export function pageTiebaContentParts(parts,{offset=0,limit=40}={}){
   const end=Math.min(parts.length,offset+limit);return {items:parts.slice(offset,end),offset,total_parts:parts.length,next_offset:end<parts.length?end:null,read_only:true}
 }
 
+function containsTiebaReplyCoordinates(body){
+  const coordinate=/[\s{,]:?["']?(thread_id|post_id|sub_reply_id|reply_uid)["']?(?:\s*[:=]\s*|\s+)(?:"[1-9]\d{0,29}"|'[1-9]\d{0,29}'|[1-9]\d{0,29})(?=[\s,}])/gu
+  for(const map of body.matchAll(/\{[^{}]*\}/gu)){
+    const keys=new Set(Array.from(map[0].matchAll(coordinate),match=>match[1]))
+    if(!keys.has('thread_id'))continue
+    if(keys.size>1)return true
+    const prefix=body.slice(Math.max(0,map.index-48),map.index)
+    if(/(?:["']target["']\s*:\s*|(?:\{|\s):target\s+)$/u.test(prefix))return true
+  }
+  return false
+}
+
 export function assertTiebaPublishableText(body,{knownFace=()=>false,reply=false}={}){
   if(typeof body!=='string'||!body.isWellFormed())throw new TiebaContentError('贴吧发表正文必须是完整文本')
+  if(reply&&containsTiebaReplyCoordinates(body))throw new TiebaContentError('正文包含内部贴吧回复坐标，未发表。'+TIEBA_REPLY_BODY_GUIDE)
   if(bareMarkers(body).length)throw new TiebaContentError('正文包含未渲染的贴吧协议占位；请改用自然文字或已支持的真实媒体，不改写已冻结草稿')
   const ranges=protectedRanges(body)
   for(const match of body.matchAll(bracketLabels())){

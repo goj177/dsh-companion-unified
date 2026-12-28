@@ -6,7 +6,7 @@ export const TIEBA_READ_MAX_CHARS=4000
 export const TIEBA_DARK_HUMOR_REPLY_GUIDE='在地狱笑话吧回帖时，优先用「地狱但好笑」的方式接梗。抓住原帖的荒诞之处，用冷面反差、一本正经的歪理，或把原梗顺势推一步，给出意外却说得通的落点。一句能落地就停。笑点围绕这件事，避免靠骂人撑场。别在正文里报风格口号。正经求助照常回答。'
 /** Canonical platform reads shared by the runtime and model tool schema. */
 export const NATIVE_READ_OPERATIONS=Object.freeze({
-  system:['status','tieba_diagnostics','persona_export','capabilities','resources','people','reference_search','reference_read','learning_status','mood_status','speech_status','diary_status','action_recall'],qq:['status','history','recent','groups','members','moderation_target'],
+  system:['status','tieba_diagnostics','persona_export','capabilities','resources','people','person_identity','reference_search','reference_read','learning_status','mood_status','speech_status','diary_status','action_recall'],qq:['status','history','recent','groups','members','moderation_target'],
   bilibili:['image','status','browse','feed','search','video','subtitles','comments','thread','watch','transcribe','emotes','direct_messages','live_history','share_materials'],
   tieba:['direct_contacts','direct_messages','status','browse','bar','forum_role','search','own_history','own_account_history','peer_history','thread','sub_replies','conversation','image','images','emotes','followed','style_refs','bar_style','evolution_status'],
 })
@@ -22,7 +22,7 @@ const types={image_ref:text(240),bar:text(120),query:text(500),bvid:{type:'strin
 const tiebaHistoryTypes={thread_id:numericId,post_id:numericId,peer_uid:numericId,bar:text(160),title:text(180),kind:{type:'string',enum:['tieba.post','tieba.reply']},body_contains:text(200),include_body:{type:'boolean'},include_unseen:{type:'boolean'},limit:{type:'integer',minimum:1,maximum:12},after_ms:{type:'integer',minimum:1},before_ms:{type:'integer',minimum:1},offset:types.offset,max_chars:{type:'integer',minimum:1,maximum:1800}}
 const tiebaAccountHistoryTypes={...tiebaHistoryTypes,kind:{type:'string',enum:['tieba.sign','tieba.signature']}}
 const tiebaPeerHistoryTypes={peer_uid:numericId,bar:text(160),limit:{type:'integer',minimum:1,maximum:20}}
-const required={own_history:[],peer_history:['peer_uid'],image:['image_ref'],bar:['bar'],forum_role:['bar'],search:['query'],video:['bvid'],subtitles:['bvid'],watch:['bvid'],transcribe:['bvid'],thread:{bilibili:['oid','type','root'],tieba:['thread_id']},sub_replies:['thread_id','post_id'],conversation:['thread_id','post_id'],members:['query'],direct_messages:['talker_uid'],live_history:['room_id'],share_materials:['bvid'],bar_style:['bar']}
+const required={person_identity:['query'],own_history:[],peer_history:['peer_uid'],image:['image_ref'],bar:['bar'],forum_role:['bar'],search:['query'],video:['bvid'],subtitles:['bvid'],watch:['bvid'],transcribe:['bvid'],thread:{bilibili:['oid','type','root'],tieba:['thread_id']},sub_replies:['thread_id','post_id'],conversation:['thread_id','post_id'],members:['query'],direct_messages:['talker_uid'],live_history:['room_id'],share_materials:['bvid'],bar_style:['bar']}
 const object=(properties,keys=[])=>({type:'object',properties,required:keys,additionalProperties:false})
 
 const publicKeywordPattern=/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._'’·，。、！？+（）-]*$/u
@@ -64,13 +64,23 @@ export function autonomousPublicReadArgs(platform,operation,args){
 const readPlatforms=selection=>Array.isArray(selection)?selection.filter(platform=>Object.hasOwn(NATIVE_READ_OPERATIONS,platform)):
   Object.hasOwn(NATIVE_READ_OPERATIONS,selection)?[selection]:Object.keys(NATIVE_READ_OPERATIONS)
 
+function systemReadArgs(operation){
+  if(operation==='person_identity')return object({query:{...text(512),minLength:1},platform:text(32),limit:types.limit},['query'])
+  if(operation==='people')return object({query:text(1000),platform:text(32),limit:types.limit})
+  if(operation==='action_recall'){
+    const properties=Object.fromEntries(NATIVE_ACTION_RECALL_FIELDS.map(key=>[key,{}]))
+    return object({...properties,limit:{type:'integer',minimum:1,maximum:12},include_draft:{type:'boolean'},
+      after_ms:{type:'integer',minimum:0},before_ms:{type:'integer',minimum:0}})
+  }
+  return {type:'object',additionalProperties:true}
+}
 export function nativeReadParameters(onlyPlatform){
   const platforms=readPlatforms(onlyPlatform)
   const branches=[]
   for(const platform of platforms)for(const operation of NATIVE_READ_OPERATIONS[platform]){
     const fields=NATIVE_READ_SPECS[platform]?.[operation]??[],need=Array.isArray(required[operation])?required[operation]:required[operation]?.[platform]??[]
     const actionTypes=operation==='own_history'?tiebaHistoryTypes:operation==='own_account_history'?tiebaAccountHistoryTypes:operation==='peer_history'?tiebaPeerHistoryTypes:null
-    const args=platform==='system'?{type:'object',additionalProperties:true}:object(Object.fromEntries(fields.map(key=>[key,actionTypes?actionTypes[key]:platform==='tieba'&&key==='max_chars'?{...types.max_chars,maximum:TIEBA_READ_MAX_CHARS}:types[key]??text(240)])),need)
+    const args=platform==='system'?systemReadArgs(operation):object(Object.fromEntries(fields.map(key=>[key,actionTypes?actionTypes[key]:platform==='tieba'&&key==='max_chars'?{...types.max_chars,maximum:TIEBA_READ_MAX_CHARS}:types[key]??text(240)])),need)
     branches.push(object({platform:{type:'string',enum:[platform]},operation:{type:'string',enum:[operation]},args},['operation',...(need.length||operation==='own_history'?['args']:[])]))
   }
   return {type:'object',properties:{platform:{type:'string',enum:platforms},operation:{type:'string',enum:[...new Set(platforms.flatMap(p=>NATIVE_READ_OPERATIONS[p]))]},args:{type:'object'}},required:['operation'],additionalProperties:false,anyOf:branches}
@@ -87,7 +97,7 @@ export function nativeAutonomousPublicReadParameters(originSchema,platforms){
 
 export function nativeReadDescription(platform){
   const scope=platform?readPlatforms(platform):['bilibili','tieba','qq','system']
-  const examples={bilibili:'browse(mode?,page?)按设置批量读取视频内容预览；feed(mode,page,limit)；video(bvid)返回aid。comments(oid,type,page,limit)读评论；thread(oid,type,root,page,limit)读楼中楼，type用数字字符串"1"表示视频，root用真实根评论ID。',tieba:'browse(bar?,page?)按设置批量浏览多帖文字预览；bar只读标题列表；thread(thread_id,post_id?,page,limit)读楼层；回复具体主楼时传post_id，目标楼优先呈现，按floor和author_uid逐楼阅读，不把邻楼观点归给来者；sub_replies(thread_id,post_id,page,limit)读楼中楼。conversation(thread_id,post_id,limit?,sub_limit?,sub_page?,sub_offset?)一次读取真实目标主楼和该楼楼中楼，父楼用limit，子楼用sub_limit（1至30，默认沿用limit），分开保留作者、来源和分页；原thread/sub_replies仍可单独调用。own_history 依据真实的 thread_id、post_id、peer_uid 或 bar 和完整 title 查询当前账号过去已确认的公开发帖、回复，需要核对原话时 include_body=true。别人问有没有回过时可加 include_unseen=true。unseen 是当时受理却不可见的状态，没有原文或链接。查不到则按未核实处理。own_account_history 查已核验的签到和签名变动。state_only 表示当时读取到状态，不能说本轮执行过。peer_history(peer_uid,bar?,limit?) 查与该 UID 对应的过去公开往来，按帖子和发言人区分。',qq:'moderation_target()解析当前管理员禁言或解禁指令，自动匹配目标并返回默认或指定时长；优先使用它，省去猜查询参数。groups列出允许群；members(query,conversation_id?,limit?)按原昵称查实际成员，支持唯一近似匹配，重名需明确UID，QQ号不模糊匹配。history(conversation_id,count)读群最近消息；recent读本地记录。groups仅主人管理员私聊或本机主人可用；群内配置管理员的明确禁言/解禁指令，可用members精确查询该指令原昵称，不能查询其他群或无关成员。',system:'按列出的操作读取状态与索引。'}
+  const examples={bilibili:'browse(mode?,page?)按设置批量读取视频内容预览；feed(mode,page,limit)；video(bvid)返回aid。comments(oid,type,page,limit)读评论；thread(oid,type,root,page,limit)读楼中楼，type用数字字符串"1"表示视频，root用真实根评论ID。',tieba:'browse(bar?,page?)按设置批量浏览多帖文字预览；bar只读标题列表；thread(thread_id,post_id?,page,limit)读楼层；回复具体主楼时传post_id，目标楼优先呈现，按floor和author_uid逐楼阅读，不把邻楼观点归给来者；sub_replies(thread_id,post_id,page,limit)读楼中楼。conversation(thread_id,post_id,limit?,sub_limit?,sub_page?,sub_offset?)一次读取真实目标主楼和该楼楼中楼，父楼用limit，子楼用sub_limit（1至30，默认沿用limit），分开保留作者、来源和分页；原thread/sub_replies仍可单独调用。own_history 依据真实的 thread_id、post_id、peer_uid 或 bar 和完整 title 查询当前账号过去已确认的公开发帖、回复，需要核对原话时 include_body=true。别人问有没有回过时可加 include_unseen=true。unseen 仅记录当时已受理、平台回执带限制提示且公开可见性未核验的回复。该列表只有状态。查不到则按未核实处理。own_account_history 查已核验的签到和签名变动。state_only 表示当时读取到状态，不能说本轮执行过。peer_history(peer_uid,bar?,limit?) 查与该 UID 对应的过去公开往来，按帖子和发言人区分。',qq:'moderation_target()解析当前管理员禁言或解禁指令，自动匹配目标并返回默认或指定时长；优先使用它，省去猜查询参数。groups列出允许群；members(query,conversation_id?,limit?)按原昵称查实际成员，支持唯一近似匹配，重名需明确UID，QQ号不模糊匹配。history(conversation_id,count)读群最近消息；recent读本地记录。groups仅主人管理员私聊或本机主人可用；群内配置管理员的明确禁言/解禁指令，可用members精确查询该指令原昵称，不能查询其他群或无关成员。',system:'查某人的互动先用 person_identity，以完整昵称、UID 或短编号核对平台身份。重名会分开返回，可按平台缩小范围。action_recall 的 limit 为1到12。'}
   if(examples.bilibili)examples.bilibili+=' 评论附图按该评论image_refs用companion_image({image_ref})查看；image(image_ref)只登记原图，不等于看图。'
   if(scope.includes('system'))examples.system+=' 欧鲸鲸的家里，主人问自己刚才有没有发帖、回某楼或点赞时，先查 action_recall。args 可用 platform、conversation、thread_id、post_id、object_id、bvid、kind、body_contains、action_id、limit 等定位。只按回执报告结果。找旧稿显式指定 include_draft:true 及确切位置或 action_id。'
   if(examples.tieba)examples.tieba+=' own_history 的正文有 next_offset 时，指定返回的 post_id 和 include_body:true，按 offset 续读同一条。帖内原图按逐楼image_refs用companion_image({image_ref})查看，不能凭[图片]占位猜内容；image(image_ref)只登记已读原图并返回asset_ref，不等于看图。images(bar?,query?,limit?)选已收藏且可发表的图片；emotes(query?,limit?)查贴吧自带表情名称。'
@@ -99,10 +109,13 @@ function nativeTiebaThreadReplyTone(store,{actor_uid,thread_id,post_id,conversat
   if(!coordinates||coordinates.thread_id!==thread_id||coordinates.parent_post_id!==(post_id??null)||thread_id.length>100||
     typeof actor_uid!=='string'||!/^[1-9]\d{0,99}$/.test(actor_uid))return undefined
   // Private owner instructions are journaled separately from platform settings so older versions can still read the store.
+  // The IDs are decimal. Bound the exact key prefix (':' precedes ';').
+  // Unary + keeps SQLite off the much broader log/status and platform indexes.
+  const key=`tieba:thread-reply-tone:${thread_id}:${actor_uid}`
   const row=store.db.prepare(`SELECT metadata_json FROM journal_events
-    WHERE event_key GLOB ? AND event_type='log' AND platform='tieba' AND direction='internal'
-      AND visibility='owner' AND status='recorded' AND source_type='native_tieba_thread_reply_tone'
-    ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(`tieba:thread-reply-tone:${thread_id}:${actor_uid}:*`)
+    WHERE event_key>=? AND event_key<? AND +event_type='log' AND +platform='tieba' AND direction='internal'
+      AND visibility='owner' AND status='recorded' AND +source_type='native_tieba_thread_reply_tone'
+    ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(key+':',key+';')
   if(!row)return undefined
   const rule=JSON.parse(row.metadata_json)
   if(rule.thread_id!==thread_id||rule.actor_uid!==actor_uid||!Number.isSafeInteger(rule.until)||rule.until<=now||rule.until>8640000000000000||

@@ -31,9 +31,12 @@ export class NativeTiebaSignScheduler{
     return{allowed:true,settings}
   }
   _replyWaiting(){
+    // Check the active queue before inspecting workflow-blocked drafts.
     return !!this.store.db.prepare(`SELECT 1 FROM actions WHERE platform='tieba'
-      AND ((kind IN ('tieba.reply','tieba.post','tieba.message') AND (${NATIVE_OUTBOX_STATUS_SQL}) IN ('queued','leased','submitting'))
-        OR (kind='activity.incoming' AND status IN ('queued','leased','running'))) LIMIT 1`).get()
+      AND kind='activity.incoming' AND status IN ('queued','leased','running')
+      UNION ALL SELECT 1 FROM actions WHERE platform='tieba'
+      AND kind IN ('tieba.reply','tieba.post','tieba.message') AND status IN ('queued','leased','submitting','blocked')
+      AND (${NATIVE_OUTBOX_STATUS_SQL}) IN ('queued','leased','submitting') LIMIT 1`).get()
   }
   _scope(settings){return hash(String(settings.document.account_entity_id??'')+'\0'+settings.document.credential_ref)}
   _snapshot(day,scope){const row=this.store.db.prepare("SELECT metadata_json FROM journal_events WHERE event_key=? AND source_type='native_tieba_sign_scheduler'").get('tieba-sign-followed:'+day+':'+scope);if(!row)return null;const data=JSON.parse(row.metadata_json);if(data.day!==day||data.account_scope!==scope)return null;return barsOf(data.bars)}

@@ -101,10 +101,11 @@ export class NativeOutbox {
     const eventName = 'action.' + transition.split(':')[0]
     const status = ['leased','submitting'].includes(action.status) ? 'pending' : action.status
     const {conversation_id:conversation,visibility}=actionVisibility(action)
+    const publishedText=action.kind==='tieba.post'&&action.target.video_asset_id?action.target.title:action.body
     this.store.appendJournalEvent({ id: 'journal:' + digest(key), event_key: key,
       event_type: action.status === 'confirmed' ? 'experience' : 'log',
       platform: action.platform, conversation_id: conversation, visibility, direction: 'out', status,
-      text: action.status === 'confirmed' && !text ? action.body : text, source_at: at,
+      text: action.status === 'confirmed' && !text ? publishedText : text, source_at: at,
       source_type: 'native_action_service', recorded_at: at, metadata: { action_id: action.id, kind: action.kind,
         event_name: eventName, action_status: action.status, request_digest: action.request_digest, ...metadata } })
   }
@@ -241,18 +242,58 @@ export class NativeOutbox {
     this.store._write()
     return this.store.transaction(()=>{
       const old=this.get(id,{internal:true}),at=this._now()
-      if(!old||old.platform!=='tieba'||old.kind!=='tieba.reply'||old.status!=='unknown'||old.request_digest!==expected_digest||old.metadata.network_started!==true||old.metadata.confirmed_rejection===true)throw new Error('核验仅能确认摘要一致、网络已开始且结果未明的原回复')
+      if(!old||old.platform!=='tieba'||old.status!=='unknown'||old.request_digest!==expected_digest||old.metadata.network_started!==true||old.metadata.confirmed_rejection===true)throw new Error('核验仅能确认摘要一致、网络已开始且结果未明的原发表')
+      if(old.kind==='tieba.post'&&old.target.video_asset_id)return this._reconcileVideoPublication(old,proof,detail,at)
+      if(old.kind!=='tieba.reply')throw new Error('核验仅适用于原贴吧回复或视频主题')
       const readback=proof?.readback
       if(!isPlainObject(proof)||proof.source!=='server_receipt'||proof.accepted!==true||proof.rejected===true||proof.code!==undefined&&proof.code!==0||typeof proof.server_id!=='string'||!/^\d+$/.test(proof.server_id)||BigInt(proof.server_id)===0n||proof.confirmation_source!=='exact_server_readback'||proof.reconciled!==true||proof.no_publication!==true||!isPlainObject(readback)||readback.post_id!==proof.server_id||readback.thread_id!==old.target.thread_id||readback.body_sha256!==old.body_digest||readback.request_digest!==old.request_digest||readback.attempted_at!==old.metadata.attempted_at||readback.parent_post_id!==(old.target.post_id||undefined)||readback.parent_sub_reply_id!==(old.target.sub_reply_id||undefined)||!isDeepStrictEqual(readback.emotes,old.target.emotes??[])||!Array.isArray(readback.asset_hashes)||readback.asset_hashes.length!==(old.target.asset_ids??[]).length||readback.asset_hashes.some((row,i)=>row.asset_id!==old.target.asset_ids[i]||!/^([a-f0-9]{64})$/.test(row.sha256)))throw new Error('核验必须携带与原稿、媒体及目标一致的完整官方回读证明')
       if(old.target.mention&&readback.mention_uid!==old.target.mention.uid)throw new Error('核验缺少与原稿一致的真实艾特')
       if(this.store.db.prepare("SELECT id FROM actions WHERE id<>? AND platform='tieba' AND status='confirmed' AND json_extract(receipt_json,'$.server_id')=? LIMIT 1").get(id,proof.server_id))throw new Error('该楼层已有其他已确认动作，不能重复认领')
       const platformId=this.store.getDocument('settings')?.value.platform_document_ids?.tieba??'tieba',entity_id=this.store.getDocument(platformId)?.value.account_entity_id,binding=entity_id?this.store.listPlatformIdentities({namespace:'tieba',entity_id,role:'account'}):[]
       if(binding.length!==1||readback.author_uid!==binding[0].platform_uid||!Number.isSafeInteger(readback.source_at)||readback.source_at<old.metadata.attempted_at-5000||readback.source_at>old.metadata.attempted_at+180000||readback.source_at>old.updated_at+60000||proof.server_id===old.target.post_id||proof.server_id===old.target.sub_reply_id||old.target.reply_uid&&proof.reply_uid!==old.target.reply_uid||readback.asset_hashes.some(row=>this.store.db.prepare('SELECT sha256 FROM assets WHERE id=?').get(row.asset_id)?.sha256!==row.sha256))throw new Error('核验回读的账号、时间或原素材摘要不符')
-      const receipt=validateJson(proof,{object:true,maxBytes:65536}),metadata={...old.metadata,last_detail:detail,lease_token:'',lease_until:0,reconciled_at:at,confirmed_rejection:false}
-      const updated=this.store.db.prepare("UPDATE actions SET status='confirmed',receipt_json=?,metadata_json=?,updated_at=?,confirmed_at=? WHERE id=? AND status='unknown' AND request_digest=?").run(encode(receipt),encode(metadata),at,at,id,expected_digest)
-      if(updated.changes!==1)throw new Error('核验期间原动作已变化，未覆盖')
-      const action=this.get(id);this._event(action,'reconciled:'+proof.server_id,{text:detail,metadata:{server_id:proof.server_id,network_replayed:false},at});return action
+      return this._savePublicationReconciliation(old,proof,detail,at)
     })
+  }
+  _reconcileVideoPublication(old,proof,detail,at){
+    const id=value=>typeof value==='string'&&/^[1-9]\d{0,39}$/.test(value)
+    const readback=proof?.readback,asset=old.target.video_asset_id,submit=old.metadata.video_submission_started_at
+    const expectedFollowup=!!(old.body.trim()||old.target.mention)
+    if(!isPlainObject(proof)||proof.source!=='server_receipt'||proof.accepted!==true||proof.rejected===true||proof.code!==undefined&&proof.code!==0||
+      proof.confirmation_source!=='exact_server_readback'||proof.reconciled!==true||proof.no_publication!==true||
+      proof.transport!==(old.metadata.video_transport??'official_video_editor')||!['official_video_editor','official_video_app_api'].includes(proof.transport)||
+      !id(proof.server_id)||!id(proof.thread_id)||proof.followup_required!==expectedFollowup||!isPlainObject(readback)||
+      readback.post_id!==proof.server_id||readback.thread_id!==proof.thread_id||readback.floor!==1||readback.video_present!==true||
+      readback.title!==old.target.title||readback.bar!==old.target.bar?.trim()||!id(readback.forum_id)||
+      readback.forum_id!==old.metadata.video_forum_id||readback.request_digest!==old.request_digest||readback.attempted_at!==old.metadata.attempted_at||
+      readback.video_submitted_at!==submit||!/^[a-f0-9]{64}$/.test(readback.response_sha256??'')||
+      !/^asset:[a-f0-9]{64}$/.test(asset)||readback.video_asset_sha256!==asset.slice(6))
+      throw new Error('需核对与原稿、视频摘要及目标一致的官网视频主题')
+    const platformId=this.store.getDocument('settings')?.value.platform_document_ids?.tieba??'tieba'
+    const account=this.store.getDocument(platformId)?.value.account_entity_id
+    const binding=account?this.store.listPlatformIdentities({namespace:'tieba',entity_id:account,role:'account'}):[]
+    const saved=this.store.db.prepare('SELECT sha256,media_type FROM assets WHERE id=?').get(asset)
+    const before=old.metadata.video_before_thread_ids
+    if(binding.length!==1||proof.account_uid!==binding[0].platform_uid||proof.account_uid!==old.metadata.video_account_uid||readback.author_uid!==proof.account_uid||
+      !Number.isSafeInteger(submit)||submit<old.metadata.attempted_at||submit>old.updated_at||
+      !Number.isSafeInteger(readback.source_at)||readback.source_at<Math.floor(submit/1000)*1000||
+      readback.source_at>Math.min(at+5000,submit+3600000)||!Array.isArray(before)||before.some(value=>!id(value))||before.includes(proof.thread_id)||
+      old.receipt.thread_id!==undefined&&old.receipt.thread_id!==proof.thread_id||
+      saved?.media_type!=='video/mp4'||saved.sha256!==readback.video_asset_sha256)
+      throw new Error('视频核验回读的账号、提交时间或原素材不符')
+    if(this.store.db.prepare(`SELECT 1 FROM actions WHERE id<>? AND platform='tieba' AND status='confirmed' AND
+      (json_extract(receipt_json,'$.server_id')=? OR kind='tieba.post' AND json_extract(receipt_json,'$.thread_id')=?) LIMIT 1`).get(old.id,proof.server_id,proof.thread_id))
+      throw new Error('该视频主题已有其他已确认动作，不能重复认领')
+    return this._savePublicationReconciliation(old,proof,detail,at)
+  }
+  _savePublicationReconciliation(old,proof,detail,at){
+    const receipt=validateJson(proof,{object:true,maxBytes:65536})
+    const metadata={...old.metadata,last_detail:detail,lease_token:'',lease_until:0,reconciled_at:at,confirmed_rejection:false}
+    const updated=this.store.db.prepare("UPDATE actions SET status='confirmed',receipt_json=?,metadata_json=?,updated_at=?,confirmed_at=? WHERE id=? AND status='unknown' AND request_digest=?")
+      .run(encode(receipt),encode(metadata),at,at,old.id,old.request_digest)
+    if(updated.changes!==1)throw new Error('核验期间原动作已变化，未覆盖')
+    const action=this.get(old.id)
+    this._event(action,'reconciled:'+proof.server_id,{text:detail,metadata:{server_id:proof.server_id,network_replayed:false},at})
+    return action
   }
   expire({platform}={}) {
     if(platform!==undefined&&!['qq','tieba','bilibili'].includes(platform))throw new Error('动作平台无效')
@@ -275,6 +316,33 @@ export class NativeOutbox {
       if (!['draft','queued','blocked'].includes(old.status)) throw new Error('执行中、结果未知或已确认的动作不能按未发送草稿删除')
       this.store.db.prepare("UPDATE actions SET status='cancelled',updated_at=? WHERE id=?").run(this._now(),id)
       const action = this.get(id); this._event(action, 'cancelled', { text: reason })
+      return action
+    })
+  }
+  retireAbsentTiebaReply(id, {expected_digest, proof, owner_authorized=false}={}) {
+    if(owner_authorized!==true)throw new Error('只有主人明确要求补回时，才能结清确认未出现在原帖的未确认记录')
+    return this.store.transaction(()=>{
+      const old=this.get(id,{internal:true}),at=this._now()
+      if(!old||old.request_digest!==expected_digest||old.platform!=='tieba'||old.kind!=='tieba.reply'||old.status!=='unknown'||
+        old.metadata.network_started!==true||old.receipt.accepted===true||old.target.post_id||old.target.sub_reply_id||old.target.mention||
+        old.target.asset_ids?.length||old.target.emotes?.length||!Number.isSafeInteger(old.metadata.attempted_at))
+        throw new Error('只能结清已尝试且仍未确认的纯文字帖子回复')
+      const platformId=this.store.getDocument('settings')?.value.platform_document_ids?.tieba??'tieba'
+      const account=this.store.getDocument(platformId)?.value.account_entity_id
+      const binding=account?this.store.listPlatformIdentities({namespace:'tieba',entity_id:account,role:'account'}):[]
+      if(!isPlainObject(proof)||proof.source!=='authenticated_complete_thread_absence'||proof.thread_id!==old.target.thread_id||
+        proof.request_digest!==old.request_digest||proof.body_sha256!==old.body_digest||proof.attempted_at!==old.metadata.attempted_at||
+        binding.length!==1||proof.account_uid!==binding[0].platform_uid||proof.match_count!==0||!Number.isSafeInteger(proof.checked_at)||
+        proof.checked_at<old.updated_at+600000||proof.checked_at>at||proof.checked_at<at-180000||
+        !Array.isArray(proof.pages)||!proof.pages.length||proof.pages.length>30||
+        proof.pages.some((row,index)=>row?.number!==index+1||!/^[a-f0-9]{64}$/.test(row.response_sha256??'')))
+        throw new Error('缺少近期完整原帖回读、原稿摘要或已绑定账号的核验')
+      const metadata={...old.metadata,absence_check:proof,lease_token:'',lease_until:0,
+        last_detail:'用绑定账号逐页复查未找到原回复。保留原回执，结清原动作，供主人明确授权后另行补回。'}
+      this.store.db.prepare("UPDATE actions SET status='cancelled',updated_at=?,metadata_json=? WHERE id=?")
+        .run(at,encode(metadata),id)
+      const action=this.get(id)
+      this._event(action,'retired_after_authenticated_absence',{text:metadata.last_detail})
       return action
     })
   }

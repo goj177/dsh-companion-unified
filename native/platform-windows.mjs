@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { redactText } from './memory-rules.mjs'
 import { NATIVE_HOME_WORKSPACE_ID, NATIVE_HOME_WORKSPACE_TITLE } from './defaults.mjs'
 import { manualPlatformRoundWindow, platformRoundFacts } from './platform-rounds.mjs'
@@ -9,6 +9,10 @@ const terminal = new Set(['action.confirmed', 'action.blocked', 'action.unknown'
 const workerSessions = new WeakSet()
 const sourceKind = 'plugin:companion-platform-window'
 const cursorKey = 'native:platform-windows:cursor'
+const tiebaWorkerRoundLimit = 8
+const tiebaWorkerEventLimit = 768
+const windowScanRows = 8192
+const windowRelayLimit = 80
 const localTime = at => new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   hourCycle: 'h23',
@@ -29,6 +33,8 @@ export class NativePlatformWindows {
     this.opening = new Map()
     this.attached = new Set()
     this.flight = null
+    this.tiebaWorker = null
+    this.checkedRelaySeq = new WeakMap()
   }
 
   enabled(platform) {
@@ -47,7 +53,8 @@ export class NativePlatformWindows {
 
   async openWorker(batch) {
     const {platform} = batch
-    const original = this.id(platform) + (platform==='tieba'?'-independent-worker':'-worker')
+    if (platform === 'tieba') return this.openTiebaWorker(batch)
+    const original = this.id(platform) + '-worker'
     const recovered = original + '-recovered'
     let session_id = original
     const repaired = await this.workerLog(recovered)
@@ -71,6 +78,60 @@ export class NativePlatformWindows {
       await this.controller.dispose({session_id})
       throw error
     }
+  }
+
+  async openTiebaWorker(batch) {
+    const selected = this.ctx.get?.('agentDefaultModel')?.currentSelection?.()
+    const route = JSON.stringify([selected?.provider,selected?.model,selected?.reasoningEffort])
+    let worker = this.tiebaWorker
+    if (worker?.inUse) throw new Error('贴吧后台会话仍在处理上一轮')
+    if (worker) {
+      const status = this.controller.status({session_id:worker.id})
+      if (status.busy) throw new Error('贴吧后台会话仍在收尾，稍后重试')
+      if (worker.route !== route || status.status === 'unavailable' || !this.controller.get(worker.id)) {
+        await this.closeTiebaWorker()
+        worker = null
+      }
+    }
+    if (!worker) {
+      // Durable sources and receipts are in SQLite. A fresh process never
+      // reads the previous worker's append-only SDK log to start a new turn.
+      const id = this.id('tieba') + '-independent-worker-' + randomUUID()
+      await this.openWorkerSession(id,'tieba',null)
+      worker = this.tiebaWorker = {id, route, rounds:0, inUse:false}
+    }
+    worker.inUse = true
+    worker.rounds++
+    const release = async status => {
+      if (this.tiebaWorker !== worker || !worker.inUse) return
+      const agent = this.controller.get(worker.id)
+      const seq = agent?.session?.seq
+      if (status !== 'completed' || worker.rounds >= tiebaWorkerRoundLimit ||
+          !Number.isSafeInteger(seq) || seq >= tiebaWorkerEventLimit) {
+        await this.closeTiebaWorker()
+        return
+      }
+      try {
+        await this.controller.flush({session_id:worker.id})
+        worker.inUse = false
+      } catch (error) {
+        await this.closeTiebaWorker()
+        throw error
+      }
+    }
+    try {
+      return {session_id:worker.id, summary:this.recentActivitySummary('tieba',batch.id), release}
+    } catch (error) {
+      await release('not_started')
+      throw error
+    }
+  }
+
+  async closeTiebaWorker() {
+    const worker = this.tiebaWorker
+    if (!worker) return
+    this.tiebaWorker = null
+    await this.controller.dispose({session_id:worker.id})
   }
 
   async workerLog(sessionId) {
@@ -219,6 +280,44 @@ export class NativePlatformWindows {
     return true
   }
 
+  // The SDK's reviewer reads surface nodes directly, before request filtering.
+  // Fold only our own older public mirrors. Append-origin transcript, approvals,
+  // user instructions, actual tool calls and receipts remain intact.
+  async compactTiebaRelays(session) {
+    if (this.checkedRelaySeq.get(session) === session.seq || !session.surface?.nodes) return
+    const sdk = await this.controller.sdk()
+    if (this.controller.status({session_id:session.id}).busy) return
+    const nodes = session.surface.nodes
+    const groups = []
+    let count = 0, size = 0, group
+    for (let i = nodes.length - 1; i > 0; i--) {
+      const seq = nodes[i], event = session.snapshotEvents(seq,seq+1)[0]
+      const source = event?.data?.source, content = event?.data?.content
+      if (event?.type !== 'user/message' || source?.kind !== sourceKind || !source.public_activity ||
+          content?.length !== 1 || content[0].type !== 'text') {
+        group = null
+        continue
+      }
+      count++
+      size += content[0].text.length
+      if (count <= 24 && size <= 16000) continue
+      if (!group) { group = []; groups.push(group) }
+      group.push(seq)
+    }
+    if (count > 48 || size > 32000) {
+      const events = groups.map(group => {
+        const ids = group.reverse()
+        return ['user/message', sdk.createUserMessage({
+          content:[{type:'text',text:'此前 '+ids.length+' 条贴吧动态已折叠。发表状态和重复发送请核对原始回执。'}],
+          source:{kind:sourceKind,activity_event_id:'fold:'+ids[0]}
+        }), {surfaceOp:{op:'replace',startSeq:ids[0],endSeq:ids.at(-1)},sourceEventSeqs:ids}]
+      })
+      session.append(events)
+      await this.controller.flush({session_id:session.id})
+    }
+    this.checkedRelaySeq.set(session,session.seq)
+  }
+
   eventText(row) {
     const metadata = JSON.parse(row.metadata_json)
     const getAction = id => this.store.db.prepare('SELECT kind,platform,target_json,receipt_json,body,source_evidence_id FROM actions WHERE id=?').get(id ?? '')
@@ -247,7 +346,7 @@ export class NativePlatformWindows {
     const proof = JSON.parse(action.receipt_json)
     const confirmed = metadata.event_name === 'action.confirmed' && proof.accepted === true &&
       typeof proof.server_id === 'string' && /^[1-9]\d*$/.test(proof.server_id)
-    const state = confirmed ? '已发送' : ({ 'action.blocked': '发送受限', 'action.cancelled': '已取消' })[metadata.event_name] ?? '发表结果待核对'
+    const state = confirmed ? '已发送' : ({ 'action.blocked': row.platform==='tieba'&&proof.rejected===true&&proof.code===210009?'贴吧退回本次发表（210009）':'发送受限', 'action.cancelled': '已取消' })[metadata.event_name] ?? '发表结果待核对'
     let body = action.body
     if (row.platform === 'qq') try {
       body = JSON.parse(body).map(part => part.type === 'text' ? part.text : '[媒体]').join('')
@@ -255,7 +354,8 @@ export class NativePlatformWindows {
     const tid = proof.thread_id ?? target.thread_id
     let url = ''
     if (row.platform === 'tieba' && action.kind !== 'tieba.message' && /^[1-9]\d*$/.test(tid ?? '')) {
-      url = '\nhttps://tieba.baidu.com/p/' + tid + (confirmed ? '?pid=' + proof.server_id : '')
+      const pid=confirmed?proof.server_id:target.post_id
+      url = '\nhttps://tieba.baidu.com/p/' + tid + (/^[1-9]\d*$/.test(pid??'') ? '?pid=' + pid : '')
     }
     if (row.platform === 'bilibili' && location === 'B站' && target.channel !== 'live') {
       if (action.kind === 'bilibili.dynamic' && confirmed) url = '\nhttps://t.bilibili.com/' + proof.server_id
@@ -278,15 +378,18 @@ export class NativePlatformWindows {
     const sql = this.store.db
     const snapshot = sql.prepare('SELECT value_json FROM cache_entries WHERE key=?').get(cursorKey)
     const prior = snapshot ? JSON.parse(snapshot.value_json) : {}
-    const last = prior.rowid ?? sql.prepare('SELECT COALESCE(max(rowid),0) AS n FROM journal_events').get().n
+    const tail = sql.prepare('SELECT COALESCE(max(rowid),0) AS n FROM journal_events').get().n
+    const last = prior.rowid ?? tail
     const manualRounds = {...prior.platform_rounds}
     const cursors = {...prior.platform_rowids}
-    const scanRows = `SELECT rowid,id,platform,source_type,event_key,metadata_json,recorded_at,source_at,visibility FROM journal_events
-      WHERE rowid>? AND platform=? AND
+    // Range-scan the journal tail in rowid order rather than scan all of a
+    // platform's history through its platform/time index and then sort it.
+    const scanRows = `SELECT rowid,id,platform,source_type,event_key,metadata_json,recorded_at,source_at,visibility FROM journal_events NOT INDEXED
+      WHERE rowid>? AND rowid<=? AND platform=? AND
       (source_type='native_action_service' AND status IN ('confirmed','blocked','unknown','cancelled')
         OR source_type='native_activity' AND json_extract(metadata_json,'$.event_name')='activity.enqueued'
         OR platform='qq' AND event_key LIKE 'qq:inbound_admitted:%')`
-    const readRows = sql.prepare(scanRows+' ORDER BY rowid LIMIT 80')
+    const readRows = sql.prepare(scanRows+' ORDER BY rowid LIMIT '+windowRelayLimit)
     const backfillBili = selected.includes('bilibili') && !prior.bilibili_backfilled
     const biliHistory = backfillBili ? sql.prepare(`SELECT rowid,id,platform,source_type,event_key,metadata_json,recorded_at FROM journal_events
       WHERE rowid<=? AND platform='bilibili' AND (source_type='native_action_service' AND status IN ('confirmed','blocked','unknown','cancelled')
@@ -295,7 +398,8 @@ export class NativePlatformWindows {
     for (const platform of selected) {
       const session = await this.ensure(platform)
       await this.attachWindow(session)
-      const cursor=cursors[platform]??last,rows=readRows.all(cursor,platform)
+      const cursor=cursors[platform]??last,through=Math.max(cursor,Math.min(tail,cursor+windowScanRows))
+      const rows=readRows.all(cursor,through,platform)
       const entries = (platform === 'bilibili' ? [...biliHistory, ...rows] : rows)
         .map(row => ({id: row.id, text: this.eventText(row),public_activity:row.platform==='tieba'&&row.source_type==='native_action_service'&&row.visibility==='public',activity_source_at:row.source_type==='native_action_service'?row.source_at:undefined})).filter(entry => entry.text)
       let projected
@@ -305,8 +409,9 @@ export class NativePlatformWindows {
         entries.push(...projected.entries)
       }
       if (entries.length&&!await this.append(session,entries,{require_idle:platform==='tieba'}))continue
+      if (platform === 'tieba') await this.compactTiebaRelays(session)
       if(projected)manualRounds[platform]=projected.state
-      cursors[platform]=rows.at(-1)?.rowid??cursor
+      cursors[platform]=rows.length===windowRelayLimit?rows.at(-1).rowid:through
     }
     sql.prepare(`INSERT INTO cache_entries(key,kind,schema_id,schema_version,value_json,created_at,expires_at)
       VALUES(?,'platform_windows','companion.platform_windows',1,?,?,NULL)

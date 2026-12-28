@@ -46,7 +46,7 @@ export class NativeProfileService {
 
   resolve(platform = 'main') {
     // Both reads use one snapshot if another process edits the main profile.
-    return this.store.transaction(() => {
+    return this.store.readSnapshot(() => {
       const own = this._own(platform)
       const effective = own.follow_main ? this.store.getPersonaProfile(own.main_profile_id) : own
       if (!effective || own.follow_main && effective.platform !== 'main') throw new Error('跟随的主人设不存在，请检查人设设置')
@@ -61,6 +61,35 @@ export class NativeProfileService {
 
   ownProfile(platform = 'main') { return copy(this._own(platform)) }
 
+  // Temporary directions never become persona revisions, training examples or
+  // exportable profile fields. Each render checks the clock even after sleep.
+  setTemporaryTone({instruction,until},trustedContext) {
+    owner(trustedContext)
+    const now=this.store.now()
+    if(typeof instruction!=='string'||!instruction.trim()||instruction.length>480||/[\0\r\n]/u.test(instruction)||
+      !Number.isSafeInteger(until)||until<=now||until>8640000000000000)throw Error('请提供有效的临时口吻和截止时间')
+    this.store.transaction(()=>this.store.db.prepare(`INSERT INTO cache_entries(key,kind,schema_id,schema_version,value_json,created_at,expires_at)
+      VALUES('voice:owner-temporary','voice.temporary','voice.temporary',1,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,created_at=excluded.created_at,expires_at=excluded.expires_at`)
+      .run(JSON.stringify({instruction:instruction.trim()}),now,until))
+  }
+
+  temporaryTone() {
+    const now=this.store.now()
+    const row=this.store.db.prepare("SELECT value_json FROM cache_entries WHERE key='voice:owner-temporary' AND kind='voice.temporary' AND created_at<=? AND expires_at>?").get(now,now)
+    if(!row)return ''
+    const {instruction}=JSON.parse(row.value_json)
+    return typeof instruction==='string'&&instruction.length<=480?instruction:''
+  }
+
+  expireTemporaryTone() {
+    const now=this.store.now()
+    if(this.store.readOnly||this.nextToneCheck>now)return
+    this.nextToneCheck=now+30000
+    if(this.store.db.prepare("SELECT 1 FROM cache_entries WHERE key='voice:owner-temporary' AND expires_at<=?").get(now))
+      this.store.db.prepare("DELETE FROM cache_entries WHERE key='voice:owner-temporary' AND kind='voice.temporary' AND expires_at<=?").run(now)
+  }
+
   render(platform = 'main') {
     const profile = this.resolve(platform)
     const label = { main: '主对话', qq: 'QQ', tieba: '贴吧', bilibili: 'B站' }[platform]
@@ -73,13 +102,15 @@ export class NativeProfileService {
       const accounts=entity?this.store.listPlatformIdentities({namespace:'tieba',entity_id:entity,role:'account',limit:20}):[]
       if(accounts.length===1&&accounts[0].display_name)accountHint='当前贴吧账号昵称：'+JSON.stringify(accounts[0].display_name)+'；UID '+accounts[0].platform_uid+'。这是你正在使用的同一个账号，角色名与平台昵称不一致不代表另一位用户；不要因为两个名字就虚构另一个账号。昵称不授予权限，也不据此关联其他人的私聊身份。'
     }
-    if(!identity&&!body&&!reference&&!accountHint)return ''
+    const temporary=this.temporaryTone()
+    if(!identity&&!body&&!reference&&!accountHint&&!temporary)return ''
     const lines=[`【当前有效人设：${label}】`]
     if(identity)lines.push(`名字：${profile.name}；自称：${profile.self_ref}；主人称呼：${profile.owner_address}。`)
     if(accountHint)lines.push(accountHint)
     if(body||reference)lines.push('正文具体要求优先于一般风格和参考示例。')
     if(body)lines.push('【主要行为正文】',profile.body_md)
     if(reference)lines.push('【可选表达参考】',stringifyJson({traits:profile.traits,voice:profile.voice}))
+    if(temporary)lines.push('【当前临时口吻】仅调整说话方式，优先于原有语气。保留身份、事实、权限和引用原文，不沉淀为长期习惯。',temporary)
     return lines.join('\n')
   }
 

@@ -107,6 +107,34 @@ export class NativeResources {
     for(const candidate of candidates){try{const file=fs.realpathSync(candidate);if(fs.statSync(file).isFile()){fs.accessSync(file,fs.constants.X_OK);return file}}catch{}}
     throw publicError('本地'+name+'尚未准备好')
   }
+  tiebaVideoCover=async({input_path,signal})=>{
+    const ffmpeg=this._tool('ffmpeg'),options={signal,timeout_ms:20000,max_output:5*1024*1024}
+    const capture=at=>run(ffmpeg,['-nostdin','-hide_banner','-loglevel','error','-ss',at,
+      '-protocol_whitelist','file,pipe','-i',input_path,'-map','0:v:0','-frames:v','1',
+      '-vf','scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2',
+      '-q:v','3','-c:v','mjpeg','-f','image2pipe','pipe:1'],options)
+    let bytes=await capture('2')
+    if(!bytes.length)bytes=await capture('0')
+    if(!bytes.length)throw publicError('未能从视频提取贴吧封面')
+    return {bytes,media_type:'image/jpeg'}
+  }
+  tiebaVideoAsset=async({bytes,signal})=>{
+    if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>100*1024*1024)throw publicError('贴吧视频素材尺寸无效')
+    const work=fs.mkdtempSync(path.join(physical(path.join(this.runtime,'tmp')),'tieba-video-'))
+    const input_path=path.join(work,'source.mp4')
+    try{
+      fs.writeFileSync(input_path,bytes,{mode:0o600,flag:'wx'})
+      const raw=await run(this._tool('ffprobe'),['-v','error','-protocol_whitelist','file,pipe',
+        '-select_streams','v:0','-show_entries','format=duration:stream=width,height','-of','json',input_path],
+      {signal,timeout_ms:15000,max_output:65536})
+      const metadata=JSON.parse(raw.toString('utf8')),video=metadata?.streams?.[0],durationSeconds=Number(metadata?.format?.duration)
+      if(!Number.isFinite(durationSeconds)||durationSeconds<1||!Number.isSafeInteger(video?.width)||
+         !Number.isSafeInteger(video?.height)||video.width<1||video.height<1||video.width*video.height>100000000)
+        throw publicError('本机未能确认 MP4 的时长和画面尺寸')
+      const cover=await this.tiebaVideoCover({input_path,signal})
+      return {width:video.width,height:video.height,durationSeconds,cover}
+    }finally{fs.rmSync(work,{recursive:true,force:true})}
+  }
   _python(){
     const file=path.join(this.runtime,'asr',process.platform==='win32'?'Scripts/python.exe':'bin/python')
     try{if(fs.existsSync(file)){fs.accessSync(file,fs.constants.X_OK);return file}}catch{}

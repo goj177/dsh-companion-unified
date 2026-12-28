@@ -2,10 +2,12 @@ import { isPlainObject } from './contracts.mjs'
 
 const collections=new Set(['shared_stickers','tieba_images'])
 const imageTypes=new Set(['image/png','image/jpeg','image/gif','image/webp'])
+const tiebaId=value=>typeof value==='string'&&/^[1-9]\d{0,99}$/.test(value)
+const validBar=value=>typeof value==='string'&&value.length>0&&value.isWellFormed()&&!/[\0\r\n]/.test(value)
 
 /** Publication ACL only. The caller must obtain this asset from NativeAssets
  * so its bytes/hash/type have already been verified; this never reads files. */
-export function canPublishAsset(asset,{platform,bar}={}){
+export function canPublishAsset(asset,{platform,bar,thread_id,post_id,sub_reply_id='',reply_uid}={}){
   if(!['bilibili','qq','tieba'].includes(platform)||!isPlainObject(asset)||!imageTypes.has(asset.media_type)||!isPlainObject(asset.manifest))return false
   if(bar!==undefined&&(typeof bar!=='string'||!bar.isWellFormed()||/[\0\r\n]/.test(bar)))return false
   const manifest=asset.manifest,registrations=Array.isArray(manifest.registrations)?manifest.registrations.filter(isPlainObject):[]
@@ -23,5 +25,15 @@ export function canPublishAsset(asset,{platform,bar}={}){
   }
   // A second public registration can authorize the identical SHA bytes, while
   // an explicit current catalog prohibition still wins over every public grant.
-  return active.length>0||manifest.visibility==='public'||registrations.some(row=>row.visibility==='public')
+  const publicGrant=active.length>0||manifest.visibility==='public'||registrations.some(row=>row.visibility==='public')
+  const avatarGrants=manifests.filter(row=>Object.hasOwn(row,'avatar_reply')).map(row=>row.avatar_reply)
+  if(!avatarGrants.length)return publicGrant
+
+  // Generated avatars are retained privately. The drawing grant covers only
+  // the verified Tieba reply addressed to the applicant, including its floor.
+  if(publicGrant||platform!=='tieba'||!avatarGrants.every(grant=>isPlainObject(grant)&&validBar(grant.bar)&&
+    [grant.thread_id,grant.post_id,grant.reply_uid].every(tiebaId)&&
+    (grant.sub_reply_id===undefined||grant.sub_reply_id===''||tiebaId(grant.sub_reply_id))))return false
+  return avatarGrants.some(grant=>grant.bar===bar&&grant.thread_id===thread_id&&grant.post_id===post_id&&
+    (grant.sub_reply_id??'')===sub_reply_id&&grant.reply_uid===reply_uid)
 }

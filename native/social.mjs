@@ -8,6 +8,7 @@ import {outboundAllowed} from './tieba-http.mjs'
 import {redactText} from './memory-rules.mjs'
 import {NativeRoundPolicy} from './round-policy.mjs'
 import {hasContextualTiebaReplyDecision} from './social-participation.mjs'
+import {canPublishAsset} from './asset-policy.mjs'
 import { NativeOutbox,NATIVE_OUTBOX_STATUS_SQL,actionVisibility } from './outbox.mjs'
 import { isPlainObject } from './contracts.mjs'
 import {NativeSharing,isCompletedShareIntent,SharingPolicyError} from './sharing.mjs'
@@ -33,6 +34,15 @@ function bilibiliIncomingTargetMatches(target,original){
 }
 export const isQQModeration=kind=>kind==='qq.mute'||kind==='qq.unmute'
 const isStateAction=kind=>isQQModeration(kind)||kind==='tieba.sign'
+const isTiebaVideoTopic=(kind,target)=>kind==='tieba.post'&&Object.hasOwn(target,'video_asset_id')
+function tiebaVideoAuthority(context){
+  const {session_id,actor_entity_id:owner_entity_id,source_scope}=context
+  if(context.platform!=='harness'||context.actor_uid!=='local-owner'||context.owner_authorized!==true||context.can_manage!==true||
+    context.autonomous===true||context.in_home_workspace!==true||!session_id||!owner_entity_id||!source_scope?.startsWith('user:'))
+    throw new Error('只有欧鲸鲸的家中本机主人的真实指令可以发表贴吧视频')
+  return {session_id,owner_entity_id,source_scope}
+}
+function sameTiebaVideoOwner(left,right){return !!left&&left.session_id===right.session_id&&left.owner_entity_id===right.owner_entity_id}
 function assertPublicTiebaRecipient(body,context){
   if(context.platform!=='tieba'||context.autonomous!==true||context.owner_authorized===true||!context.actor_uid||/^dm:/.test(context.conversation_id??''))return
   const plain=(decodeTiebaPublicText(body,{redact:false})??body).replace(/“[^”]*”|「[^」]*」|"[^"]*"/gu,'')
@@ -96,6 +106,7 @@ export class NativeSocial {
   }
   _authorize(kind,target,context={}){
     const platform=this._permission(kind,target)
+    if(isTiebaVideoTopic(kind,target))tiebaVideoAuthority(context)
     if(kind==='tieba.reply'&&Object.hasOwn(target,'mention')&&(context.owner_authorized!==true||context.autonomous===true))throw new Error('新楼艾特需要主人的明确授权')
     if(isQQModeration(kind)){
       if(!qqModerationAuthorized(kind,target,context))throw new Error('群管理仅限本轮真实管理员的明确文字命令；请问清群、成员和时长，不从引用或其他平台借权限')
@@ -114,12 +125,24 @@ export class NativeSocial {
     throw new Error('当前会话未获得这个平台或目标的发表权限')
   }
   _incomingTargets(context){
-    return this.store.db.prepare("SELECT target_json FROM actions WHERE platform=? AND kind='activity.incoming' AND json_extract(metadata_json,'$.execution')='model' AND json_extract(metadata_json,'$.human')=1 AND json_extract(metadata_json,'$.batch_id')=?").all(context.platform,context.task_id).map(row=>JSON.parse(row.target_json))
+    return this.store.db.prepare("SELECT target_json,json_extract(metadata_json,'$.trigger') AS trigger FROM actions WHERE platform=? AND kind='activity.incoming' AND json_extract(metadata_json,'$.execution')='model' AND json_extract(metadata_json,'$.human')=1 AND json_extract(metadata_json,'$.batch_id')=?").all(context.platform,context.task_id)
+      .map(({target_json,trigger})=>({target:JSON.parse(target_json),trigger}))
+  }
+  completeTiebaIncomingTarget(kind,target,context={}){
+    if(kind!=='tieba.reply'||!isPlainObject(target)||Object.hasOwn(target,'reply_uid')||!target.sub_reply_id||
+      context.platform!=='tieba'||context.autonomous!==true||context.owner_authorized===true||context.can_manage===true||
+      context.manual===true||typeof context.task_id!=='string'||!context.task_id)return target
+    const matches=this._incomingTargets(context).filter(({target:source})=>source.channel==='comment'&&
+      sameIncomingTarget(target,source,['bar','thread_id','post_id','sub_reply_id']))
+    if(matches.length!==1||matches[0].trigger!=='incoming')return target
+    const {actor_uid,reply_uid}=matches[0].target
+    if(typeof reply_uid!=='string'||!/^[1-9]\d{0,29}$/.test(reply_uid)||actor_uid!==undefined&&actor_uid!==reply_uid)return target
+    return {...target,reply_uid}
   }
   incomingActionKinds(context={}){
     if(context.owner_authorized===true||context.can_manage===true||context.autonomous!==true||!['tieba','bilibili'].includes(context.platform)||typeof context.task_id!=='string'||!context.task_id)return null
     const originals=this._incomingTargets(context);if(!originals.length)return null
-    return [...new Set(originals.map(original=>context.platform==='bilibili'?'bilibili.reply':original.channel==='dm'?'tieba.message':'tieba.reply'))]
+    return [...new Set(originals.map(({target:original})=>context.platform==='bilibili'?'bilibili.reply':original.channel==='dm'?'tieba.message':'tieba.reply'))]
   }
   _checkAutonomousFunnyFace(input,context){
     if(context.autonomous!==true||input.kind!=='tieba.reply'||!input.target.emotes?.includes('滑稽'))return
@@ -135,7 +158,7 @@ export class NativeSocial {
   }
   _incomingTarget(kind,target,context){
     const originals=this._incomingTargets(context);if(!originals.length)return
-    const allowed=originals.some(original=>{
+    const allowed=originals.some(({target:original})=>{
       if(context.platform==='tieba')return original.channel==='dm'
         ?kind==='tieba.message'&&sameIncomingTarget(target,original,['recipient_uid','conversation_id'])
         :kind==='tieba.reply'&&sameIncomingTarget(target,original,['bar','thread_id','post_id'])&&(!original.sub_reply_id||sameIncomingTarget(target,original,['sub_reply_id','reply_uid']))
@@ -194,6 +217,14 @@ export class NativeSocial {
     const row=matches[0],metadata=JSON.parse(row.metadata_json)
     if(metadata.trigger!=='manual'&&!hasContextualTiebaReplyDecision(this.store,{incoming_task_id:row.id,task_id:context.task_id,session_id:context.session_id??'',source_evidence_id:row.source_evidence_id}))throw new Error('请先根据上下文确认实际谈话对象是自己，并为这条来信选择reply，才可准备发表')
     const source=JSON.parse(row.target_json)
+    if(metadata.avatar_followup_of){
+      let image
+      try{if(target.asset_ids?.length===1)image=this.providers.tieba?.assets?.read?.(target.asset_ids[0])}catch{}
+      const expected='avatar-campaign:'+createHash('sha256').update(source.thread_id+':'+source.source_message_id).digest('hex')
+      const registered=image?.source_ref===expected||image?.manifest?.registrations?.some(entry=>entry.source_ref===expected)
+      if(!registered||target.reply_uid!==source.actor_uid||!canPublishAsset(image,{platform:'tieba',...target}))
+        throw new Error('头像补画须带当前报名原楼生成的那张图，正文不能单独提交')
+    }
     const workflow=this.workflowReplyRecipient?.(row.id,context,target)
     const workflow_recipient_uid=typeof workflow==='string'?workflow:workflow?.uid
     let publicContext;try{publicContext=JSON.parse(metadata.public_context??'null')}catch{}
@@ -234,7 +265,8 @@ export class NativeSocial {
   async _prepare(input,trusted_context={}){
     fields(input,['kind','target','body','idempotency_key','source_evidence_id','not_before'])
     if(!KINDS.has(input.kind)||!isPlainObject(input.target))throw new Error('社交操作或目标无效')
-    if(input.kind==='tieba.reply'&&typeof input.body==='string')input={...input,body:normalizeTiebaReplyEmotes(input.body)}
+    if(input.kind==='tieba.reply')input={...input,target:this.completeTiebaIncomingTarget(input.kind,input.target,trusted_context),
+      body:typeof input.body==='string'?normalizeTiebaReplyEmotes(input.body):input.body}
     if(isQQModeration(input.kind)){
       if(input.body!==undefined&&input.body!=='')throw new Error('禁言与解禁不发表正文，请将body置空')
       input={...input,target:normalizeQQModerationTarget(input.kind,input.target,trusted_context),body:''}
@@ -247,7 +279,8 @@ export class NativeSocial {
     if(input.kind==='tieba.post'&&trusted_context.autonomous===true&&!round.isTiebaExplore(scope))throw new Error('只有贴吧浏览轮次可以自主发新帖')
     this._checkRound(round,scope,input)
     const incoming=this._requireIncomingDecision(input.kind,input.target,trusted_context)
-    const workflowPlan=incoming?.workflow_plan??this._bilibiliWorkflowPlan(input,trusted_context)??
+    const privateTiebaPlan=input.kind==='tieba.message'?this.workflowTiebaMessage?.({context:trusted_context,target:input.target}):null
+    const workflowPlan=incoming?.workflow_plan??privateTiebaPlan??this._bilibiliWorkflowPlan(input,trusted_context)??
       this.workflowActivityAction?.({platform,kind:input.kind,context:trusted_context})
     const prepareWorkflow=prepare=>this._prepareWorkflowAction(prepare,workflowPlan)
     if(incoming?.workflow_recipient_uid)input={...input,target:{...input.target,reply_uid:incoming.workflow_recipient_uid}}
@@ -336,7 +369,20 @@ export class NativeSocial {
         checkReplyExpression(input.body)
         this._checkAutonomousFunnyFace(input,trusted_context)
       }})
-    const result=prepareWorkflow(prepare)
+    const result=isTiebaVideoTopic(input.kind,input.target)?this.store.transaction(()=>{
+      const authority=tiebaVideoAuthority(trusted_context)
+      if(provider.videoPostAvailable?.()!==true||typeof provider.assets?.validateTiebaOwnerVideo!=='function')
+        throw new Error('贴吧视频发布通道尚未配置')
+      provider.assets.validateTiebaOwnerVideo(input.target.video_asset_id,authority)
+      const prepared=prepareWorkflow(prepare),action=this.outbox.get(prepared.action.id,{internal:true})
+      if(prepared.duplicate){
+        if(!sameTiebaVideoOwner(action.metadata.tieba_video_authority,authority))throw new Error('视频草稿不属于当前主人会话')
+        return prepared
+      }
+      const metadata={...action.metadata,tieba_video_authority:authority}
+      this.store.db.prepare('UPDATE actions SET metadata_json=? WHERE id=?').run(JSON.stringify(metadata),action.id)
+      return {...prepared,action:this.outbox.get(action.id)}
+    }):prepareWorkflow(prepare)
     if(input.kind==='bilibili.share')result.action=this.sharing.decorate(result.action,trusted_context)
     return result
   }
@@ -344,6 +390,8 @@ export class NativeSocial {
     return this.store.transaction(()=>{
       const action=this.outbox.get(action_id,{internal:true});if(!action)throw new Error('草稿不存在')
       this._authorize(action.kind,action.target,trusted_context)
+      if(isTiebaVideoTopic(action.kind,action.target)&&!sameTiebaVideoOwner(action.metadata.tieba_video_authority,tiebaVideoAuthority(trusted_context)))
+        throw new Error('仅原主人会话可批准此视频草稿')
       this._assertWorkflowAction(action)
       const scope=action.metadata?.prepared_in?.round_id,round=this._tiebaRound()
       this._checkRound(round,scope,action)
@@ -409,8 +457,9 @@ export class NativeSocial {
     const images=original.target.asset_ids?.length??0,gap=this.store.getDocument(original.platform)?.value[original.platform]?.risk?.write_gap_ms??0
     // A scheduled publication owns bounded preflight time, not merely the old
     // two-minute write lease. It can never outlive its carrier or task timeout.
+    const minimumLease=isTiebaVideoTopic(original.kind,original.target)?600000:120000
     const lease_ms=Number.isSafeInteger(scope?.deadline_at)?Math.min(3600000,Math.max(1,scope.deadline_at-this._now())):
-      Math.min(3600000,Math.max(120000,(images+1)*Math.max(0,gap)+120000))
+      Math.min(3600000,Math.max(minimumLease,(images+1)*Math.max(0,gap)+120000))
     const lease=this.outbox.lease(action_id,{authorization,expected_digest,lease_ms})
     if(!lease.allowed)return {ok:false,status:lease.action.status,action:lease.action,published:false,not_before:lease.action.not_before}
     let network_started=false,result,policy_failure
@@ -443,13 +492,14 @@ export class NativeSocial {
       ||finiteTime(platformState?.paused_until)&&platformState.paused_until>this._now()))this.activity?.blockPlatform?.(action.platform,{reason:result.detail||'平台要求完成验证',until:platformState?.verification_required?null:platformState?.paused_until??null})
     // Local receipt registration cannot cause a confirmed network action to
     // be sent again, even if the memory writer is temporarily unavailable.
+    const publishedText=isTiebaVideoTopic(action.kind,action.target)?action.target.title:action.body
     const registered=typeof result.memory_evidence_id==='string'?this.store.db.prepare('SELECT platform,status,source_type,source_message_id,CAST(text AS BLOB) text_bytes FROM evidence WHERE id=?').get(result.memory_evidence_id):null
     const alreadyRecorded=action.status==='confirmed'&&registered?.platform===action.platform&&registered.status==='confirmed'&&registered.source_type==='server_action'
-      &&registered.source_message_id===action.receipt.server_id&&Buffer.from(registered.text_bytes).toString('utf8')===action.body
+      &&registered.source_message_id===action.receipt.server_id&&Buffer.from(registered.text_bytes).toString('utf8')===publishedText
     if(this.memory&&!alreadyRecorded&&action.kind!=='tieba.sign'){try{
       const visibility=actionVisibility(action),receipt=action.status==='confirmed'?{ok:true,status:'confirmed',id:action.receipt.server_id,code:0}:{ok:false,status:action.status}
       this.memory.ingestActionReceipt({platform:action.platform,conversation_id:visibility.conversation_id||String(action.target.thread_id??action.target.object_id??'public'),
-        actor_uid:'self',kind:['reply','comment','post','dynamic'].includes(action.kind.split('.')[1])?action.kind.split('.')[1]:'action',text:action.body,
+        actor_uid:'self',kind:['reply','comment','post','dynamic'].includes(action.kind.split('.')[1])?action.kind.split('.')[1]:'action',text:publishedText,
         source_message_id:action.receipt.server_id??'',source_at:action.confirmed_at??action.updated_at,visibility:visibility.visibility,receipt})
     }catch{}}
     return {ok:action.status==='confirmed',status:action.status,action,published:action.kind!=='tieba.sign'&&action.status==='confirmed',...(action.kind==='tieba.sign'?{executed:action.status==='confirmed'}:{}),message:result.detail??'',not_before:this.outbox.get(action_id).not_before}

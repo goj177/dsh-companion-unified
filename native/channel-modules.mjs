@@ -12,7 +12,7 @@ const managedModules={
 }
 export const optionalModuleIds=Object.freeze(Object.keys(managedModules))
 export const channelModuleIds=Object.freeze(['qq','tieba','bilibili'])
-const operations=new Set(['install','enable','disable','uninstall'])
+const operations=new Set(['install','uninstall'])
 const statePrefix=id=>'optional-module:'+id+':'
 
 export function previousTiebaModerationStatus(bundles){
@@ -45,21 +45,22 @@ export function nativePlatformDocument(store,id,settings=store.getDocument('sett
   return row?.type==='platform_settings'&&row.value.platform===id?row:null
 }
 
+// Older rows retain both flags. Only an active selection is installed in the
+// current catalog; a former paused module still keeps all of its native data.
+const selected=state=>state?.installed===true&&state.enabled===true
+
 export function nativeModuleInstalled(store,id){
-  return Object.hasOwn(managedModules,id)&&stateOf(store,id)?.installed===true
+  return Object.hasOwn(managedModules,id)&&selected(stateOf(store,id))&&
+    (!channelModuleIds.includes(id)||nativePlatformDocument(store,id)?.value.enabled===true)
 }
 
-export function nativeModuleActivationEnabled(store,id){
-  const state=Object.hasOwn(managedModules,id)?stateOf(store,id):null
-  return state?.installed===true&&state.enabled
-}
+export const nativeModuleActivationEnabled=nativeModuleInstalled
 
 export function nativeModuleEnabled(store,id){
-  if(!nativeModuleActivationEnabled(store,id))return false
+  if(!nativeModuleInstalled(store,id))return false
   if(id==='appearance')return true
   if(id===tiebaModerationModuleId)return nativeModuleEnabled(store,'tieba')
-  const settings=store.getDocument('settings')?.value
-  return settings?.enabled!==false&&nativePlatformDocument(store,id,settings)?.value.enabled===true
+  return store.getDocument('settings')?.value.enabled!==false
 }
 
 function writeState(store,id,state){
@@ -80,7 +81,7 @@ export function adoptLegacyTiebaModeration(store,status,{holder_id,now}){
     const lease=store.getDocument('runtime-lease:channels')
     if(lease?.type!=='runtime_lease'||lease.value.holder_id!==holder_id||lease.value.lease_until<=now)return
     const enabled=status==='enabled'
-    writeState(store,tiebaModerationModuleId,{installed:true,enabled,revision:enabled?2:1})
+    writeState(store,tiebaModerationModuleId,{installed:enabled,enabled,revision:enabled?2:1})
   })
 }
 
@@ -103,12 +104,11 @@ export class NativeChannelModules{
     const {store}=this,settings=store.getDocument('settings')?.value
     return optionalModuleIds.map(id=>{
       const state=stateOf(store,id),document=channelModuleIds.includes(id)?nativePlatformDocument(store,id,settings):null
-      const available=this.#available(state,document,id),installed=available&&state.installed
-      const enabled=installed&&state.enabled&&document?.value.enabled!==false
-      const status=!available?'unavailable':!installed?'not_installed':enabled?'enabled':'disabled'
+      const available=this.#available(state,document,id),installed=available&&selected(state)&&document?.value.enabled!==false
+      const status=!available?'unavailable':installed?'enabled':'not_installed'
       return {id,...managedModules[id],kind:'managed',managed:true,revision:(state?.revision??0)+(document?.revision??0),
-        editable:available&&!store.readOnly&&this.writable(),installed,enabled,status,
-        active:enabled&&(id===tiebaModerationModuleId?nativeModuleEnabled(store,'tieba'):id==='appearance'||settings?.enabled!==false)}
+        editable:available&&!store.readOnly&&this.writable(),installed,enabled:installed,status,
+        active:installed&&(id===tiebaModerationModuleId?nativeModuleEnabled(store,'tieba'):id==='appearance'||settings?.enabled!==false)}
     })
   }
 
@@ -121,17 +121,13 @@ export class NativeChannelModules{
       const state=stateOf(store,id),document=channelModuleIds.includes(id)?nativePlatformDocument(store,id):null
       if(!this.#available(state,document,id))throw new Error('此模块当前不可管理')
       if(state.revision+(document?.revision??0)!==expected_revision)throw new Error('模块版本冲突，请刷新后再操作')
-      if(id===tiebaModerationModuleId&&(operation==='install'||operation==='enable')&&!nativeModuleInstalled(store,'tieba'))
-        throw new Error('请先安装贴吧模块')
-      if(operation==='enable'&&!state.installed)throw new Error('请先安装模块')
-      if(operation==='install'&&state.installed)return {changed:false,document_id:document?.id}
-      const installed=operation==='install'||operation!=='uninstall'&&state.installed
-      const enabled=operation==='enable'
-      const installationChanged=installed!==state.installed||enabled!==state.enabled
-      const settingsChanged=!!document&&enabled!==document.value.enabled
-      if(installationChanged)writeState(store,id,{installed,enabled,revision:state.revision+1})
+      const installed=operation==='install'
+      if(id===tiebaModerationModuleId&&installed&&!nativeModuleInstalled(store,'tieba'))throw new Error('请先安装贴吧模块')
+      const installationChanged=installed!==state.installed||installed!==state.enabled
+      const settingsChanged=!!document&&installed!==document.value.enabled
+      if(installationChanged)writeState(store,id,{installed,enabled:installed,revision:state.revision+1})
       if(settingsChanged)store.putDocument({id:document.id,type:document.type,schema_id:document.schema_id,
-        schema_version:document.schema_version,expected_revision:document.revision,value:{...document.value,enabled}})
+        schema_version:document.schema_version,expected_revision:document.revision,value:{...document.value,enabled:installed}})
       return {changed:installationChanged||settingsChanged,document_id:document?.id}
     })
   }

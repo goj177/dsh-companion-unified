@@ -76,8 +76,9 @@ export class NativeBilibili {
     if(old.dm_device_id)value.dm_device_id=old.dm_device_id
     const saved=this.store.putDocument({id:state.id,type:'bilibili_inbox_state',expected_revision:current.revision,value});state.revision=saved.revision;state.value=clone(saved.value);return state
   })}
-  async _incoming({channel,key,uid,name,body,conversation_id,source_at,source_time_raw='',target,visibility,dispatch_key,context_text='',manual=false}){
+  async _incoming({channel,key,uid,name,body,conversation_id,source_at,source_time_raw='',target,visibility,dispatch_key,context_text='',manual=false,private_source}){
     this._checkEnabled();if(!this.activity?.enqueueIncoming)throw new BilibiliError('统一活动队列尚未就绪',{code:'queue_unavailable'});uid=biliId(uid);text(body);let evidence
+    private_source?.assert_current()
     if(this.memoryRuntime?.ingestHumanMessage)evidence=await this.memoryRuntime.ingestHumanMessage({platform:'bilibili',conversation_id,actor_uid:uid,display_name:name??'',text:body,source_message_id:channel+':'+key,source_at,source_time_raw,visibility})
     else if(this.store.getDocument('settings')?.value.memory?.enabled!==false){const prior=this.store.getPlatformIdentity('bilibili',uid),identity=this.store.upsertPlatformIdentity({namespace:'bilibili',platform_uid:uid,...(prior?{entity_id:prior.entity_id,role:prior.role}:{role:'person'}),display_name:name||prior?.display_name||''});evidence=this.memory.recordEvidence({platform:'bilibili',conversation_id,actor_uid:uid,actor_entity_id:identity.entity_id,direction:'in',kind:'message',text:body,source_message_id:channel+':'+key,source_at,source_time_raw,source_type:'user',visibility,source:{kind:'user',explicit:false,pipeline:'native-bilibili-inbox'}})}
     if(channel==='comment'&&visibility==='public'&&evidence?.ok&&key===target.parent_reply_id){
@@ -89,7 +90,10 @@ export class NativeBilibili {
       }
     }
     this._checkEnabled()
-    return this.activity.enqueueIncoming({platform:'bilibili',kind:'incoming',trigger:manual?'manual':'incoming',not_before:this.nextIncomingReplyAt(),idempotency_key:inboxKey(this._accountKey(),channel,dispatch_key??key),target:{conversation_id,actor_uid:uid,...target},body,...(evidence?.id?{source_evidence_id:evidence.id}:{}),human:true,heavy:false},{public_context:context_text})
+    private_source?.assert_current()
+    const private_account_uid=channel==='dm'&&private_source&&private_source.account_uid===accountSourceUid(this.store,'bilibili',this._settings().value.account_entity_id)
+      ?private_source.account_uid:undefined
+    return this.activity.enqueueIncoming({platform:'bilibili',kind:'incoming',trigger:manual?'manual':'incoming',not_before:this.nextIncomingReplyAt(),idempotency_key:inboxKey(this._accountKey(),channel,dispatch_key??key),target:{conversation_id,actor_uid:uid,...target},body,...(evidence?.id?{source_evidence_id:evidence.id}:{}),human:true,heavy:false},{public_context:context_text,private_account_uid})
   }
   _checkEnabled(ownerLogin=false){assertRunActive();if(this.closed)throw new BilibiliError('B站服务已关闭',{code:'closed'});if(!nativeModuleInstalled(this.store,'bilibili'))throw new BilibiliError('B站模块尚未安装',{code:'disabled'});if(this.store.getDocument('settings')?.value.enabled===false||!ownerLogin&&!nativeModuleEnabled(this.store,'bilibili'))throw new BilibiliError('B站功能当前关闭',{code:'disabled'});const state=this._state().value;if(state.verification_required)throw new BilibiliError('B站需要主人处理验证；暂停网络请求',{code:'verification_required'});if(state.paused_until>this._now())throw new BilibiliError('B站风控退避中，请稍后再试',{code:'risk_pause'})}
   _replyQuota(day=shanghaiTime(this._now())){
@@ -451,7 +455,7 @@ export class NativeBilibili {
     if(policy.enabled!==true&&!force)return {enabled:false,polled:false,items:0,new_events:0,queued:0,empty:true,model_calls:0}
     if(!this.activity?.enqueueIncoming)throw new BilibiliError('统一活动队列尚未接入',{code:'queue_unavailable'})
     const state=this._inboxState();if(state.value.last_poll_at&&this._now()-state.value.last_poll_at<(force?0:policy.poll_interval_ms??180000))return {enabled:true,polled:false,skipped:true,reason:'poll_interval',items:0,new_events:0,queued:0,empty:true,model_calls:0}
-    const cred=await this._credential(),self_uid=this._assertAccount(await this._nav(cred));const seen=new Set(state.value.reply_seen_ids),people=new Set(state.value.reply_seen_people_uids),configured=comments_only?['replies','mentions']:(policy.channels??['replies','mentions']),hasComments=configured.some(channel=>['replies','mentions'].includes(channel)),channels=[...new Set([...configured.filter(channel=>!['replies','mentions'].includes(channel)),...(hasComments?policy.scope==='replies'?['replies']:policy.scope==='mentions'?['mentions']:['replies','mentions']:[])])]
+    const link=this._settings().value,cred=await this._credential(),self_uid=this._assertAccount(await this._nav(cred));const seen=new Set(state.value.reply_seen_ids),people=new Set(state.value.reply_seen_people_uids),configured=comments_only?['replies','mentions']:(policy.channels??['replies','mentions']),hasComments=configured.some(channel=>['replies','mentions'].includes(channel)),channels=[...new Set([...configured.filter(channel=>!['replies','mentions'].includes(channel)),...(hasComments?policy.scope==='replies'?['replies']:policy.scope==='mentions'?['mentions']:['replies','mentions']:[])])]
     let queued=0,unresolved=0,discovered=0,ignored_non_comments=0,latest=state.value.reply_last_timestamp_raw;const failed=(raw,error)=>{unresolved++;if(!error)return;const event_key='bilibili:inbox-failure:'+sha(this._accountKey()+':'+raw+':'+String(error.message??error));if(this.store.db.prepare('SELECT id FROM journal_events WHERE event_key=?').get(event_key))return;this.store.appendJournalEvent({event_key,event_type:'log',platform:'bilibili',direction:'internal',visibility:'owner',status:'recorded',text:'单条来信未处理，已保留重试，不阻塞其他来信。',source_at:this._now(),source_type:'native_bilibili',metadata:{subtype:'inbox_item_failed',reason:redactText(String(error.message??error)).slice(0,500)}})};const cursors={},threads=new Map(),baseline=!state.value.reply_baseline,oldBoundary=BigInt(state.value.reply_last_timestamp_raw)
     for(const channel of channels){if(!['replies','mentions'].includes(channel))continue;const kind=channel==='replies'?'reply':'at';const{data}=await this._get('/x/msgfeed/'+kind,{platform:'web',build:0,mobi_app:'web'},{cred});const items=data.items??[]
       for(const item of items){const raw=String(item.reply_time??item.at_time??'');let key;try{key=kind+':'+biliId(item.id)}catch(error){failed(raw,error);continue}if(!/^\d+$/.test(raw)){failed(raw);continue}if(BigInt(raw)>BigInt(latest))latest=raw;if(baseline){seen.add(key);continue}if(BigInt(raw)<oldBoundary||seen.has(key))continue;if(nonCommentMention(item)){seen.add(key);ignored_non_comments++;continue}discovered++;let resolved;try{resolved=await this._resolveInbox(item,{threads,self_uid})}catch(error){failed(raw,error);continue}if(!resolved){failed(raw);continue}
@@ -466,7 +470,14 @@ export class NativeBilibili {
     if(hasComments){state.value.reply_baseline=true;if(!unresolved)state.value.reply_last_timestamp_raw=baseline&&BigInt(latest)<BigInt(Math.floor(this._now()/1000))?String(Math.floor(this._now()/1000)):latest;this._saveInboxState(state)}
     const channel_errors=[],permissions=this._settings().config.permissions??{}
     const collect=async(channel,allowed,run)=>{if(!channels.includes(channel))return null;if(!allowed)return {polled:false,queued:0,observed:0,reason:'reply_permission_disabled'};try{return await run()}catch(error){if(['authentication_required','account_mismatch','verification_required','risk_pause','closed'].includes(error.code))throw error;channel_errors.push({channel,code:typeof error.code==='string'?error.code:'check_failed',message:redactText(String(error.message??error)).slice(0,300)});return {polled:false,queued:0,observed:0,failed:true}}}
-    const dm=await collect('dm',permissions.direct_message===true,()=>pollDirectMessages(this,state,policy)),live=await collect('live',permissions.live_danmaku===true,()=>pollLive(this,state,policy))
+    const assertDMAccount=()=>{
+      this._checkEnabled()
+      const current=this._settings().value
+      if(this._accountKey()!==state.value.account_key||current.credential_ref!==link.credential_ref||current.account_entity_id!==link.account_entity_id)
+        throw new BilibiliError('私信接收账号或凭据已变更，保留原检查点',{code:'account_changed'})
+      this._assertAccount({isLogin:true,mid:self_uid})
+    }
+    const dm=await collect('dm',permissions.direct_message===true,()=>pollDirectMessages(this,state,policy,{cred,account_uid:self_uid,assert_current:assertDMAccount})),live=await collect('live',permissions.live_danmaku===true,()=>pollLive(this,state,policy))
     unresolved+=channel_errors.length
     state.value.last_poll_at=this._now();this._saveInboxState(state);this._saveState({last_poll_at:this._now(),cursors})
     const totalQueued=queued+(dm?.queued??0)+(live?.queued??0),new_events=totalQueued+unresolved
@@ -640,7 +651,7 @@ export class NativeBilibili {
       }
       // Resolve every local image before the first upload; a missing sticker never degrades to a different text-only publication.
       const local=[];for(const id of images){if(!this.assets?.read)throw new BilibiliError('原生图片资产读取尚未接入',{code:'invalid_asset'});let asset;try{asset=await this.assets.read(text(id,160))}catch{throw new BilibiliError('原生图片资产缺失或完整性校验失败',{code:'invalid_asset'})}if(!canPublishAsset(asset,{platform:'bilibili'}))throw new BilibiliError('图片未获得公开发表许可；QQ私图或未知素材不会上传',{code:'invalid_asset'});const bytes=Buffer.from(asset?.bytes??[]);if(!bytes.length||bytes.length>8*1024*1024)throw new BilibiliError('图片资产不存在或过大',{code:'invalid_asset'});local.push({bytes,...imageInfo(bytes)})}
-      const nav=await this._nav(cred);this._assertAccount(nav)
+      const nav=await this._nav(cred),account_uid=this._assertAccount(nav)
       const pictures=[]
       for(const image of local){const form=new FormData();form.append('file_up',new Blob([image.bytes],{type:image.media_type}),'upload.'+image.extension);form.append('category','daily');form.append('csrf',cred.bili_jct);const upload=await this._http(HOST+'/x/dynamic/feed/draw/upload_bfs',{method:'POST',body:form,cred,onWrite,continuation:marked,is_reply});if(!upload.response.ok||upload.payload.code!==0||!upload.payload.data?.image_url)throw new BilibiliError('图片上传未确认，正文未发表',{code:'image_upload_unconfirmed'});const data=upload.payload.data;pictures.push({img_src:trustedBiliUrl(data.image_url,{cdn:true}).href,img_width:Number(data.image_width)||image.width,img_height:Number(data.image_height)||image.height})}
       if(pictures.length){if(params)params.pictures=JSON.stringify(pictures);else{requestBody.dyn_req.pics=pictures.map(row=>({img_src:row.img_src,img_width:row.img_width,img_height:row.img_height}));requestBody.dyn_req.scene=2}}
@@ -663,7 +674,8 @@ export class NativeBilibili {
       }
       if(!server_id){if(channel==='live')try{await this.liveHistory({room_id:target.room_id,limit:20})}catch{}return result('unknown','B站返回成功码，但未返回非零发表ID；不自动重发')}
       this._saveState({last_write_at:this._now()})
-      return result('confirmed','服务器已确认',{source:'server_receipt',accepted:true,code:0,server_id,...(['bilibili.like','bilibili.coin'].includes(kind)?{verified_by:'fresh_relation_read',target_bvid:target.bvid}:{})})
+      return result('confirmed','服务器已确认',{source:'server_receipt',accepted:true,code:0,server_id,
+        ...(['comment','dynamic'].includes(channel)?{account_uid}:{})})
     }catch(error){
       const stored=action?.id?this.store.db.prepare('SELECT metadata_json FROM actions WHERE id=?').get(action.id):null;if(stored&&JSON.parse(stored.metadata_json).network_started)started=true
       return result(started?'unknown':error instanceof BilibiliError&&['unsupported_share_target','invalid_action','invalid_action_lease','invalid_reply_target','target_not_resolved','permission_denied','invalid_asset','invalid_target','invalid_input','verification_required','account_mismatch'].includes(error.code)?'blocked':'not_started',error instanceof BilibiliError?error.message:'B站操作未完成，未自动重试')

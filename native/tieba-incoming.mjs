@@ -9,6 +9,7 @@ import {pendingTopicReference} from './continuity.mjs'
 import {nativeStanceContinuity} from './stance-continuity.mjs'
 import {tiebaEventsForIncoming,tiebaPublicEventAccount} from './tieba-public-events.mjs'
 import {nativeTiebaPeerReplyReceipts} from './action-recall.mjs'
+import {nativePlatformDocument} from './channel-modules.mjs'
 import {historyStart} from './history-window.mjs'
 import {canonicalBar} from './tieba-atmosphere.mjs'
 import {tiebaConversationCoordinates as peerConversation} from './tieba-target.mjs'
@@ -24,7 +25,7 @@ export function tiebaQuestionAccusesRepeatContact(task,body){
   if(tiebaIncomingQuestionFocus(task?.body,source)!=='own_experience')return false
   // Avoid treating a single question as a pattern of targeting the account.
   const plain=String(body??'').replace(/「[^」]*」|“[^”]*”|『[^』]*』|"[^"\n]*"/gu,'')
-  return /(?:我|本鱼|本鲸)一[^。！？；\n]{1,26}就(?:又|来|要|开始)?追着(?:我|本鱼|本鲸)?问|你(?:每次|总是|老是|三天两头|天天)(?:都|又)?(?:来)?(?:追着(?:我|本鱼|本鲸)?问|找(?:我|本鱼|本鲸)茬)/u.test(plain)
+  return /(?:我|本人)一[^。！？；\n]{1,26}就(?:又|来|要|开始)?追着(?:我|本人)?问|你(?:每次|总是|老是|三天两头|天天)(?:都|又)?(?:来)?(?:追着(?:我|本人)?问|找(?:我|本人)茬)/u.test(plain)
 }
 export function tiebaReplyPerspectiveIssue(task,target,body){
   const incoming=task?.target
@@ -221,7 +222,16 @@ export function currentTiebaIncomingView(store,batch,self_uid){
     if(!source||source.actor_uid!==task.target.actor_uid||source.conversation_id!==task.target.conversation_id||source.text!==task.body||envelope?.source_context?.account_self_uid!==self_uid||envelope.source_context.current_speaker_uid!==source.actor_uid)return task
     const {public_image_sources=[],...context}=envelope
     if(!Array.isArray(public_image_sources))return task
-    const events=tiebaEventsForIncoming(store,task.target,task.body,context,source.source_at??undefined)
+    let events=tiebaEventsForIncoming(store,task.target,task.body,context,source.source_at??undefined)
+    const campaignThread=nativePlatformDocument(store,'tieba')?.value.tieba?.avatar_campaign_thread_id
+    if(task.metadata.avatar_followup_of&&task.target.thread_id===campaignThread&&context.source_context.topic_author_uid===self_uid){
+      // Drawing instructions apply when the image is made, including older sign-ups.
+      const campaignId='avatar-campaign-impression-'+campaignThread
+      const campaign=tiebaEventsForIncoming(store,task.target,task.body,context).find(event=>event.id===campaignId)
+      const rules=campaign?.facts.filter(fact=>fact.source==='owner_confirmed'&&fact.source_thread_id===campaignThread&&
+        fact.bar===task.target.bar&&fact.target==='本帖报名者'&&!fact.withhold_operator)
+      if(rules?.length)events=[{...campaign,facts:rules},...events.filter(event=>event.id!==campaignId)].slice(0,2)
+    }
     if(events.length)context.shared_events=events
     const decoded=decodeTiebaPublicText(task.body)
     if(decoded!==null)context.incoming_text_encoding='base64_aes_256_gcm'

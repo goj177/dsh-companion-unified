@@ -3,7 +3,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {redactText} from './memory-rules.mjs'
 import {NATIVE_WORKFLOW_APPLICATION_ID,NATIVE_WORKFLOW_SCHEMA_VERSION,NATIVE_WORKFLOW_WAKE_TOOL_ROUTE,NATIVE_WORKFLOW_ORIGIN_TOOL_ROUTE,
   projectWorkflowArtifactStatus,readWorkflowContinuationEnded,readWorkflowWakeToolCurrent,readWorkflowOriginToolCurrent} from './workflow-store.mjs'
-import {workflowCatalogModules} from './workflow-tool-spec.mjs'
+import {workflowCatalogModules,workflowToolAccessLabels} from './workflow-tool-spec.mjs'
 
 /** Project owner-visible registration metadata from the existing task ledger. */
 export function readNativeWorkflowToolCatalog({file,ownerScope,originTarget,now=Date.now}){
@@ -24,6 +24,10 @@ export function readNativeWorkflowToolCatalog({file,ownerScope,originTarget,now=
       json_extract(d.data,'$.catalog_module') module,
       COALESCE(json_extract(a.body,'$.description'),json_extract(t.input,'$.spec.description')) description,
       json_extract(a.body,'$.verified') verified,json_extract(a.body,'$.fixtures') fixtures,
+      json_extract(a.body,'$.access') access,
+      (SELECT json_extract(r.envelope,'$.result_asset_id') FROM events r WHERE r.source='tool_result'
+        AND json_extract(r.envelope,'$.artifact_id')=a.id AND json_type(r.envelope,'$.result_asset_id')='text'
+        ORDER BY r.created_at DESC,r.id DESC LIMIT 1) result_asset_id,
       CASE WHEN json_extract(source.envelope,'$.route')=? THEN source.envelope END wake_tool,
       CASE WHEN json_extract(source.envelope,'$.route')=? THEN source.envelope END origin_tool,
       EXISTS(SELECT 1 FROM active_events e WHERE e.id=a.event_id) AND
@@ -45,6 +49,8 @@ export function readNativeWorkflowToolCatalog({file,ownerScope,originTarget,now=
         (!origin||originTarget?.session_id===origin.session_id&&originTarget.revision===origin.origin_target_revision&&readWorkflowOriginToolCurrent(db,origin)))
       return {id:row.id,name:row.name,description,module:compare?'tieba':workflowCatalogModules.includes(row.module)?row.module:'general',
         verified:row.verified===1,fixtures:Number.isSafeInteger(row.fixtures)&&row.fixtures>0?row.fixtures:null,
+        ...(row.access?{requested_permissions:workflowToolAccessLabels(JSON.parse(row.access))}:{}),
+        ...(/^asset:[a-f0-9]{64}$/.test(row.result_asset_id??'')?{result_asset_id:row.result_asset_id}:{}),
         status,created_at:row.created_at,expires_at:row.expires_at,...(origin?{approval_route:'native_activity'}:{})}
     })
   }finally{db.close()}

@@ -125,3 +125,20 @@ export function compactTiebaMediaHint(selection,{max_chars=240,max_items=2,send_
   }
   return lines.length?heading+'\n'+lines.join('\n')+'\n'+suffix:''
 }
+
+// The worker supplies only an ordered shortlist of IDs. Both explicit reads
+// and automatic hints still consult current manifests and publication gates.
+const tiebaCatalog="SELECT id,kind,media_type,byte_size,manifest_json FROM assets WHERE kind IN ('image','sticker') AND (json_extract(manifest_json,'$.collection') IN ('tieba_images','shared_stickers') OR EXISTS(SELECT 1 FROM json_each(assets.manifest_json,'$.catalog_entries') c WHERE json_extract(c.value,'$.collection') IN ('tieba_images','shared_stickers')) OR EXISTS(SELECT 1 FROM json_each(assets.manifest_json,'$.registrations') r WHERE json_extract(r.value,'$.manifest.collection') IN ('tieba_images','shared_stickers') OR EXISTS(SELECT 1 FROM json_each(r.value,'$.manifest.catalog_entries') c WHERE json_extract(c.value,'$.collection') IN ('tieba_images','shared_stickers')))) ORDER BY created_at DESC,id LIMIT 10000"
+const recentCatalog="SELECT id,kind,media_type,byte_size,manifest_json FROM assets WHERE kind IN ('image','sticker') ORDER BY created_at DESC,id LIMIT 10000"
+export function mediaShortlist(store){
+  const ids=sql=>store.db.prepare(sql).all().filter(row=>tiebaMediaEntries(JSON.parse(row.manifest_json)).length).map(row=>row.id)
+  return {tieba:ids(tiebaCatalog),recent:ids(recentCatalog)}
+}
+export function currentMediaRows(store,platform,shortlist){
+  const tieba=platform==='tieba'
+  if(!shortlist)return store.db.prepare(tieba?tiebaCatalog:recentCatalog).all()
+  const ids=tieba?shortlist.tieba:shortlist.recent
+  if(!ids.length)return []
+  return store.db.prepare(`SELECT a.id,a.kind,a.media_type,a.byte_size,a.manifest_json FROM json_each(?) c
+    CROSS JOIN assets a ON a.id=c.value WHERE a.kind IN ('image','sticker') ORDER BY c.key`).all(JSON.stringify(ids))
+}

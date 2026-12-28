@@ -182,7 +182,8 @@ export class NativeTiebaReplies{
     if(!seed)for(const row of [...rows.values()].sort((a,b)=>a.source_at-b.source_at||a.reply_id.localeCompare(b.reply_id))){
       s._assertRun?.()
       if(seen.has(row.reply_id)||row.source_at<state.value.watermark_at)continue
-      if(tiebaBarRepliesIgnored(s._settings().config,row.bar)||row.actor.uid===account.uid||this.existing(row)){seen.add(row.reply_id);already_handled++;continue}
+      const config=s._settings().config
+      if(tiebaBarRepliesIgnored(config,row.bar)||tiebaReplyPaused(config,row.actor.uid,s._now(),row.source_at)||row.actor.uid===account.uid||this.existing(row)){seen.add(row.reply_id);already_handled++;continue}
       observed++
       try{
         if(lowInformationTiebaReply(row)){

@@ -165,7 +165,7 @@ export class NativeChannelWorkflow{
       if(decision?.kind==='silence')return false
       if(!sameAttempt(decision,scope))return true
       if(decision.kind==='read')return false
-      if(this.deferred(event.id,scope))return false
+      if(this.deferred(event.id,scope)||this.developing(event.id,scope))return false
       if(!replyDecisions.has(decision.kind))return true
       return !this.state.channelActions(event.id).some(binding=>{
         if(binding.decision_revision!==decision.revision||binding.platform!==event.envelope.platform)return false

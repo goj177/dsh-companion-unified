@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { NativeStore } from './store.mjs'
+import { canPublishAsset } from './asset-policy.mjs'
 import { isPlainObject,validateJson,stringifyJson } from './contracts.mjs'
 import { safeJson,redactText } from './memory-rules.mjs'
 
@@ -86,6 +87,7 @@ export function nativeResourceFiles(store,root){
 const KINDS=new Set(['image','sticker','voice','audio','video','file','attachment','source','diary','report','knowledge','subtitle'])
 const MIME_ALIASES={'image/jpg':'image/jpeg','audio/x-wav':'audio/wav','audio/wave':'audio/wav','audio/x-silk':'audio/silk','application/x-zip-compressed':'application/zip','text/json':'application/json'}
 const LIMITS={image:20*1024*1024,sticker:20*1024*1024,voice:20*1024*1024,audio:32*1024*1024,video:100*1024*1024,file:32*1024*1024,attachment:32*1024*1024,source:16*1024*1024,diary:16*1024*1024,report:16*1024*1024,knowledge:16*1024*1024,subtitle:16*1024*1024}
+const TIEBA_OWNER_VIDEO='tieba-owner-video'
 const MAX_READ=Math.max(...Object.values(LIMITS))
 const PUBLIC_VIEW_TTL=15*60*1000
 const MAX_PUBLIC_VIEW_BYTES=48*1024*1024
@@ -128,6 +130,53 @@ function inspectBytes(bytes,declared,kind){
 }
 const safeSource=value=>{if(typeof value!=='string'||!value.isWellFormed()||value.length>8192||value.includes('\0'))throw new Error('素材来源标识无效');return redactText(value)}
 const publicRow=row=>({id:row.id,kind:row.kind,relative_path:row.relative_path,sha256:row.sha256,byte_size:row.byte_size,media_type:row.media_type,created_at:row.created_at,source_ref:row.source_ref,manifest:JSON.parse(row.manifest_json)})
+
+const validAuthorityValue=value=>typeof value==='string'&&value.length>0&&value.length<=1024&&value.isWellFormed()&&!/[\0\r\n]/u.test(value)
+function assertTiebaVideoAuthority(authority){
+  if(!isPlainObject(authority)||!validAuthorityValue(authority.session_id)||!validAuthorityValue(authority.owner_entity_id)||
+    !validAuthorityValue(authority.source_scope)||!authority.source_scope.startsWith('user:')||authority.source_scope==='user:')
+    throw new Error('贴吧视频需绑定本机主人的真实会话授权')
+}
+
+/** Host-only import of one owner-selected regular file, never a URL or path returned by a tool. */
+export async function readLocalTiebaVideo(file){
+  if(typeof file!=='string'||!file.isWellFormed()||file.length>4096||/[\0\r\n]/u.test(file)||
+    !path.isAbsolute(file)||path.normalize(file)!==file||!/[.]mp4$/iu.test(file))throw new Error('请使用主人明确给出的本地 MP4 绝对路径')
+  return readSelectedLocalFile(file,LIMITS.video,'视频文件不可读取、包含链接、正在变动或超过 100 MiB')
+}
+
+export const TIEBA_REPLY_IMAGE_MAX_BYTES=2*1024*1024
+export async function readLocalTiebaReplyImage(file){
+  if(typeof file!=='string'||!file.isWellFormed()||file.length>4096||/[\0\r\n]/u.test(file)||
+    !path.isAbsolute(file)||path.normalize(file)!==file)throw new Error('请使用主人明确给出的本地图像绝对路径')
+  const extension=/\.(jpe?g|png|gif|webp)$/iu.exec(file)?.[1].toLowerCase()
+  if(!extension)throw new Error('请选择 JPG、PNG、GIF 或 WebP 图像')
+  const bytes=await readSelectedLocalFile(file,TIEBA_REPLY_IMAGE_MAX_BYTES,'图片不可读取、包含链接、正在变动或超过 2 MiB')
+  return {bytes,media_type:'image/'+(['jpg','jpeg'].includes(extension)?'jpeg':extension)}
+}
+
+async function readSelectedLocalFile(file,maxBytes,message){
+  const isSelectedFile=stat=>stat.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1&&owned(stat)&&stat.size>0&&stat.size<=maxBytes
+  const badFile=()=>new Error(message)
+  let handle
+  try{
+    const original=await fs.promises.lstat(file)
+    if(!isSelectedFile(original)||await fs.promises.realpath(file)!==file)throw badFile()
+    const {O_RDONLY,O_NOFOLLOW=0,O_NONBLOCK=0}=fs.constants
+    handle=await fs.promises.open(file,O_RDONLY|O_NOFOLLOW|O_NONBLOCK)
+    const before=await handle.stat()
+    if(!isSelectedFile(before)||!stable(original,before))throw badFile()
+    const bytes=Buffer.allocUnsafe(before.size)
+    for(let offset=0;offset<bytes.length;){
+      const {bytesRead}=await handle.read(bytes,offset,bytes.length-offset,offset)
+      if(!bytesRead)throw badFile()
+      offset+=bytesRead
+    }
+    const [after,currentlyNamed,currentPath]=await Promise.all([handle.stat(),fs.promises.lstat(file),fs.promises.realpath(file)])
+    if(!isSelectedFile(after)||!isSelectedFile(currentlyNamed)||!stable(before,after)||!stable(after,currentlyNamed)||currentPath!==file)throw badFile()
+    return bytes
+  }catch{throw badFile()}finally{await handle?.close()}
+}
 
 export class NativeAssets{
   constructor(options={}){
@@ -187,7 +236,35 @@ export class NativeAssets{
     return {...saved,manifest:{...saved.manifest,registrations},bytes}
   }
   readForViewing(id,session_id){return this.readPublicImageView(id,session_id)??this.read(id)}
-  put(input){
+  putTiebaOwnerVideo(bytes,authority){
+    assertTiebaVideoAuthority(authority)
+    const {session_id,owner_entity_id,source_scope}=authority
+    const asset=this.put({bytes,kind:'video',media_type:'video/mp4',visibility:'owner',source_ref:TIEBA_OWNER_VIDEO,
+      manifest:{platform:'tieba',source_kind:'owner_video',owner_session_id:session_id,owner_entity_id,source_scope}})
+    return {asset_ref:asset.id,media_type:asset.media_type,byte_size:asset.byte_size,duplicate:asset.duplicate}
+  }
+  validateTiebaOwnerVideo(id,authority){
+    assertTiebaVideoAuthority(authority)
+    const row=this._row(id)
+    if(!row||row.media_type!=='video/mp4'||!Number.isSafeInteger(row.byte_size)||row.byte_size<1||row.byte_size>LIMITS.video)
+      throw new Error('贴吧主题需要已登记的 MP4 视频素材')
+    const manifest=JSON.parse(row.manifest_json)
+    if(!Array.isArray(manifest.registrations)||!manifest.registrations.some(entry=>
+      entry?.kind==='video'&&entry.media_type==='video/mp4'&&entry.visibility==='owner'&&entry.source_ref===TIEBA_OWNER_VIDEO&&
+      entry.manifest?.platform==='tieba'&&entry.manifest.source_kind==='owner_video'&&
+      entry.manifest.owner_session_id===authority.session_id&&entry.manifest.owner_entity_id===authority.owner_entity_id))
+      throw new Error('贴吧视频未获当前主人会话的素材授权')
+    return {id:row.id,media_type:row.media_type,byte_size:row.byte_size}
+  }
+  readTiebaOwnerVideo(id,authority){
+    this.validateTiebaOwnerVideo(id,authority)
+    return this.read(id)
+  }
+  putTiebaOwnerReplyImage(media,target){
+    return this.put({...media,kind:'image',visibility:'owner',source_ref:'owner-tieba-reply-image',manifest:{avatar_reply:target}},
+      {tiebaReplyTarget:target})
+  }
+  put(input,{tiebaReplyTarget}={}){
     if(!isPlainObject(input)||Object.keys(input).some(key=>!['bytes','kind','media_type','source_ref','manifest','visibility'].includes(key))||!Buffer.isBuffer(input.bytes)&&!(input.bytes instanceof Uint8Array))throw new Error('素材写入参数无效')
     this.store._write();if(this.store._depth)throw new Error('素材文件写入不能包在外层SQL事务内')
     const bytes=Buffer.from(input.bytes),kind=input.kind,detected=inspectBytes(bytes,mediaType(input.media_type),kind),digest=hash(bytes),id='asset:'+digest,source=safeSource(input.source_ref??''),visibility=input.visibility??'owner'
@@ -196,6 +273,11 @@ export class NativeAssets{
     try{supplied=safeJson(validateJson(input.manifest??{},{object:true,maxBytes:1024*1024}))}catch{throw new Error('素材说明格式无效')}
     if(Object.hasOwn(supplied,'registrations')||supplied.visibility!==undefined&&supplied.visibility!==visibility||supplied.schema_version!==undefined&&supplied.schema_version!==1)throw new Error('素材说明不能覆盖登记权限或来源列表')
     const registration={kind,media_type:detected.media_type,declared_media_type:mediaType(input.media_type),source_ref:source,visibility,manifest:supplied},filename=digest+'.'+detected.extension
+    const publicationScope=tiebaReplyTarget&&{platform:'tieba',...tiebaReplyTarget}
+    const assertPublicationScope=manifest=>{
+      if(publicationScope&&!canPublishAsset({media_type:detected.media_type,manifest},publicationScope))
+        throw new Error('素材的既有发表权限与本次原楼授权不一致，未提交')
+    }
     return this.files.lock('assets','.'+digest+'.lock',()=>{
       let created=null
       try{return this.store.transaction(()=>{
@@ -203,17 +285,19 @@ export class NativeAssets{
         if(existing){
           const original=this.read(id);if(!original.bytes.equals(bytes))throw new Error('同SHA素材字节冲突')
           const manifest=validateJson(original.manifest,{object:true,maxBytes:1024*1024}),registrations=Array.isArray(manifest.registrations)?manifest.registrations:[]
-          if(registrations.some(row=>isDeepStrictEqual(row,registration)))return {...original,bytes:undefined,duplicate:true}
+          if(publicationScope&&canPublishAsset(original,publicationScope))return {...original,bytes:undefined,duplicate:true}
+          if(registrations.some(row=>isDeepStrictEqual(row,registration))){assertPublicationScope(manifest);return {...original,bytes:undefined,duplicate:true}}
           const catalog=[...(Array.isArray(manifest.catalog_entries)?manifest.catalog_entries:[])]
           for(const entry of Array.isArray(supplied.catalog_entries)?supplied.catalog_entries:[])if(!catalog.some(old=>isDeepStrictEqual(old,entry)))catalog.push(entry)
           const merged={...manifest,...(catalog.length?{catalog_entries:catalog}:{}),registrations:[...registrations,registration]}
-          validateJson(merged,{object:true,maxBytes:1024*1024});this.store.db.prepare('UPDATE assets SET manifest_json=? WHERE id=?').run(stringifyJson(merged),id)
+          assertPublicationScope(merged);validateJson(merged,{object:true,maxBytes:1024*1024});this.store.db.prepare('UPDATE assets SET manifest_json=? WHERE id=?').run(stringifyJson(merged),id)
           return {...publicRow({...existing,manifest_json:stringifyJson(merged)}),duplicate:true}
         }
+        const manifest={...supplied,schema_version:1,visibility,registrations:[registration]}
+        assertPublicationScope(manifest)
         const oldFile=this.files.read('assets',filename,LIMITS[kind])
         if(oldFile){if(!oldFile.bytes.equals(bytes))throw new Error('未登记同SHA路径存在冲突字节')}
         else created=this.files.write('assets',filename,bytes).stat
-        const manifest={...supplied,schema_version:1,visibility,registrations:[registration]}
         const row={id,kind,relative_path:'assets/'+filename,sha256:digest,byte_size:bytes.length,media_type:detected.media_type,created_at:this.store._now(),source_ref:source,manifest_json:stringifyJson(manifest)}
         this.store.db.prepare('INSERT INTO assets(id,kind,relative_path,sha256,byte_size,media_type,created_at,source_ref,manifest_json) VALUES(?,?,?,?,?,?,?,?,?)').run(row.id,row.kind,row.relative_path,row.sha256,row.byte_size,row.media_type,row.created_at,row.source_ref,row.manifest_json)
         return {...publicRow(row),duplicate:false}

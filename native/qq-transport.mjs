@@ -26,11 +26,20 @@ export class NativeQQTransport extends OneBotConnection {
     if(!socket||socket.readyState!==1||this.stopping||this.config.enabled?.()===false)return Promise.reject(new OneBotNotConnectedError())
     const echo=randomUUID()
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{this.pending.delete(echo);reject(new OneBotActionError('OneBot回执超时，结果未知'))},timeout_ms)
+      let sent=false
+      const expire=()=>{
+        if(this.pending.delete(echo))reject(new OneBotActionError('OneBot回执超时，结果未知'))
+      }
+      const timer=setTimeout(()=>{
+        // After a blocked event loop the timeout can run before a buffered
+        // receipt. Give already sent requests one poll phase, never resend.
+        if(sent)setImmediate(()=>setImmediate(expire))
+        else expire()
+      },timeout_ms)
       this.pending.set(echo,{resolve,reject,timer})
       const assert_send_ready=()=>{if(!this.pending.has(echo)||this.socket!==socket||socket.readyState!==1||this.stopping||this.config.enabled?.()===false)throw new OneBotNotConnectedError()}
       const fail=error=>{if(!this.pending.has(echo))return;this.pending.delete(echo);clearTimeout(timer);reject(error)}
-      const send=finalize=>{try{assert_send_ready();if(typeof finalize==='function')finalize({assert_send_ready});assert_send_ready();socket.send(encodeOneBotFrame({action,params,echo}))}catch(error){fail(error)}}
+      const send=finalize=>{try{assert_send_ready();if(typeof finalize==='function')finalize({assert_send_ready});assert_send_ready();socket.send(encodeOneBotFrame({action,params,echo}));sent=true}catch(error){fail(error)}}
       try{assert_send_ready();const gate=mark_started({assert_send_ready});if(gate&&typeof gate.then==='function')Promise.resolve(gate).then(send,fail);else send(gate)}catch(error){fail(error)}
     })
   }

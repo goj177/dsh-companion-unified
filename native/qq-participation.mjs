@@ -3,7 +3,7 @@ import {maskSpeechText} from './speech-core.mjs'
 
 const hash=value=>createHash('sha256').update(value).digest('hex')
 const norm=value=>String(value??'').normalize('NFKC').toLowerCase().trim()
-const STOP=new Set('一个 这个 这些 那个 那些 什么 怎么 为什么 不是 就是 还是 然后 因为 所以 但是 可以 没有 现在 今天 明天 昨天 你们 我们 他们 自己 知道 觉得 感觉 有点 一下 真的 哈哈 确实 回复 评论 话题 内容 视频 帖子 来源 学习 别人 人类 我的 你的 他的 我是 一句 一条 一次 一天 一点 一些 一样 喜欢 不会 这种 也是 都是 主人 大肥 邪恶 时间 工作 开始 一直 为了 出来 不懂 经验 不如 不能 可能 问题 不过 不知道 朋友 直接 当时 个人 只是 支持 以后 之后 加油 to in of up the and for with from that this'.split(' '))
+const STOP=new Set('一个 这个 这些 那个 那些 什么 怎么 为什么 不是 就是 还是 然后 因为 所以 但是 可以 没有 现在 今天 明天 昨天 你们 我们 他们 自己 知道 觉得 感觉 有点 一下 真的 哈哈 确实 回复 评论 话题 内容 视频 帖子 来源 学习 别人 人类 我的 你的 他的 我是 一句 一条 一次 一天 一点 一些 一样 喜欢 不会 这种 也是 都是 主人 时间 工作 开始 一直 为了 出来 不懂 经验 不如 不能 可能 问题 不过 不知道 朋友 直接 当时 个人 只是 支持 以后 之后 加油 to in of up the and for with from that this'.split(' '))
 const wordTokens=value=>[...new Set([...new Intl.Segmenter('zh',{granularity:'word'}).segment(norm(value))].filter(row=>row.isWordLike&&row.segment.length>=2&&row.segment.length<=32&&!STOP.has(row.segment)&&!/^\d+$/.test(row.segment)).map(row=>hash(row.segment)))].slice(0,16)
 const contains=(text,term)=>/^[a-z0-9 _-]+$/.test(term)?text.split(/[^a-z0-9_-]+/).includes(term):text.includes(term)
 

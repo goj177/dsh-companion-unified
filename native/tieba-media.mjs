@@ -39,8 +39,7 @@ export function compileTiebaMedia(body,{emotes=[],images=[]}={}){
 export function compileTiebaPcMedia(body,{emotes=[]}={}){
  return compileTiebaMedia(body,{emotes})
 }
-// The current official PC reply editor normalizes each Enter to CRLF.
-// Source: pb.160c8c07.js, core:1580 (editor delta serialization).
+// The PC reply editor normalizes each Enter to CRLF.
 export function compileTiebaReplyLineBreaks(body){
  return body.replace(/\r\n|[\r\n]/g,'\r\n')
 }

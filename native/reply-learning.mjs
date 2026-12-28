@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isPlainObject } from './contracts.mjs'
 import { redactText, searchTerms } from './memory-rules.mjs'
+import { learningBarExcluded } from './learning-source-policy.mjs'
 import { semanticMessageText } from './memory-query.mjs'
 import { actionVisibility } from './outbox.mjs'
 import { NativeStore } from './store.mjs'
@@ -162,7 +163,22 @@ export class NativeReplyLearning {
     }
     return samples
   }
-  _topic(row,reply){
+  _topic(row,reply,context){
+    // The workflow outbox may not carry an evidence ID. Recover only a unique,
+    // earlier public message at the exact addressed floor. Its text stays local
+    // to the scorer; the model only sees the owner's confirmed example or cue.
+    if(!row.source_evidence_id&&row.kind==='tieba.reply'&&context.platform==='tieba'&&reply.visibility==='public'){
+      const target=JSON.parse(row.target_json)
+      const {thread_id,post_id,sub_reply_id,reply_uid,bar}=target
+      if(!bar||!numericId(thread_id)||!numericId(post_id)||!numericId(reply_uid)||
+         (sub_reply_id!==undefined&&!numericId(sub_reply_id))||learningBarExcluded(this.store,bar))return reply.text
+      const matches=this.store.db.prepare(`SELECT text FROM evidence WHERE platform='tieba' AND conversation_id=?
+        AND source_message_id=? AND actor_uid=? AND source_at<=? AND visibility='public' AND direction='in'
+        AND source_type='user' AND kind='message' AND status IN ('confirmed','pending') LIMIT 2`).all(
+          'thread:'+thread_id+':'+post_id,'reply:'+(sub_reply_id||post_id),reply_uid,row.confirmed_at)
+      if(matches.length===1)return reply.text+'\n'+semanticMessageText(matches[0].text,{platform:'tieba'}).slice(0,400)
+      return reply.text
+    }
     if(!row.source_evidence_id)return reply.text
     const source=this.store.db.prepare("SELECT platform,conversation_id,visibility,text FROM evidence WHERE id=? AND source_type='user' AND direction='in'").get(row.source_evidence_id)
     const sameScope=source?.platform===row.platform&&(reply.visibility==='public'?source.visibility==='public':source.visibility==='conversation'&&source.conversation_id===reply.conversation_id)
@@ -179,7 +195,7 @@ export class NativeReplyLearning {
       if(!reply||!mayUseReply(reply,context))continue
       const reason=this._correction(row,reply,JSON.parse(row.mark))
       if(!reason)continue
-      const score=relevance(sample,anchors,this._topic(row,reply))
+      const score=relevance(sample,anchors,this._topic(row,reply,context))
       if(score<=bestCorrection)continue
       bestCorrection=score;correction=reason
     }
@@ -187,7 +203,7 @@ export class NativeReplyLearning {
     for(const row of this.store.db.prepare(savedRows+' ORDER BY d.updated_at DESC,d.id').iterate()){
       const reply=replySource(row)
       if(!reply||!matchingMark(JSON.parse(row.mark),row,reply)||!mayUseReply(reply,context)||this._correction(row,reply))continue
-      const score=relevance(sample,anchors,this._topic(row,reply))
+      const score=relevance(sample,anchors,this._topic(row,reply,context))
       if(score<=best)continue
       best=score;example=reply.text.slice(0,240).toWellFormed()
     }

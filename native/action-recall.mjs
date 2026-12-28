@@ -22,6 +22,7 @@ const conversationPattern=/^(?:(?:group|private|dm|live):[1-9]\d{0,29}|thread:[1
 const occurrence='COALESCE(a.confirmed_at,a.updated_at)'
 const target=key=>`json_extract(a.target_json,'$.${key}')`
 const receipt=key=>`json_extract(a.receipt_json,'$.${key}')`
+const recalledBody=`CASE WHEN a.kind='tieba.post' AND a.status='confirmed' AND ${target('video_asset_id')} IS NOT NULL THEN ${target('title')} ELSE a.body END`
 const thread=`COALESCE(${target('thread_id')},${receipt('thread_id')},${receipt('readback.thread_id')})`
 const validTime=value=>Number.isSafeInteger(value)&&value>=0
 const asId=value=>typeof value==='string'&&idPattern.test(value)?value:undefined
@@ -37,7 +38,8 @@ function validateArgs(args){
   if(server_id!==undefined&&!asServerId(server_id))throw new Error('需要完整服务器回执标识')
   if(bvid!==undefined&&(typeof bvid!=='string'||!bvidPattern.test(bvid)))throw new Error('需要完整BV号')
   if(after_ms!==undefined&&!validTime(after_ms)||before_ms!==undefined&&!validTime(before_ms)||after_ms!==undefined&&before_ms!==undefined&&after_ms>before_ms)throw new Error('操作时间范围无效')
-  if(include_draft!==undefined&&typeof include_draft!=='boolean'||!Number.isSafeInteger(limit)||limit<1||limit>12)throw new Error('查询数量或原稿过滤无效')
+  if(!Number.isSafeInteger(limit)||limit<1||limit>12)throw new Error('操作回忆 limit 必须是 1 至 12 的整数')
+  if(include_draft!==undefined&&typeof include_draft!=='boolean')throw new Error('include_draft 必须为布尔值')
   const tiebaFields=['thread_id','post_id','parent_post_id','sub_reply_id','bar','title'],biliFields=['object_id','object_type','bvid','root_reply_id','parent_reply_id']
   for(const key of ['thread_id','post_id','parent_post_id','sub_reply_id','object_id','object_type','parent_reply_id'])if(args[key]!==undefined&&!asId(args[key]))throw new Error(key+'必须是完整数字字符串')
   if(args.root_reply_id!==undefined&&args.root_reply_id!=='0'&&!asId(args.root_reply_id))throw new Error('root_reply_id必须是完整数字字符串')
@@ -67,9 +69,17 @@ export function nativeActionConfirmation(store,action){
   return proof.id_source==='exact_server_readback'&&proof.readback?.post_id===proof.server_id?'exact_server_readback':'server_receipt'
 }
 
+export function tiebaPublicationVisibilityFacts(kind,receipt){
+  if(kind!=='tieba.post'&&kind!=='tieba.reply')return null
+  // Neither the publishing receipt flag nor an authenticated readback proves
+  // what another account can see. Keep the first as a platform hint only.
+  return typeof receipt.visible==='boolean'?{platform_visibility_hint:receipt.visible}:{}
+}
+
 function actionText(action,limit){
   let value=action.body
-  if(action.kind==='qq.send'){
+  if(action.kind==='tieba.post'&&action.status==='confirmed'&&action.target.video_asset_id)value=action.target.title??''
+  else if(action.kind==='qq.send'){
     const segments=action.target.segments
     if(!Array.isArray(segments))return {text:'',text_truncated:false}
     const media={image:'[图片]',record:'[语音]',voice:'[语音]',video:'[视频]',node:'[合并转发]',face:'[表情]',at:'[@提及]'}
@@ -98,6 +108,8 @@ function projectAction(store,row,textLimit){
     if(kind==='tieba.sign')status_label=receipt.write_attempted?'官方核对为已签到':'官方核对为已签到，此次无需提交'
   }else if(relationObserved)status_label='官方已核对关系状态，此次操作暂无独立回执'
   else if(result==='failed')status_label=rejected?'平台明确拒绝':'未完成提交'
+  const video=kind==='tieba.post'&&!!target.video_asset_id,followup_required=video&&!!verified&&receipt.followup_required===true
+  if(followup_required)status_label='视频主题已确认，原稿正文或艾特仍待发表'
   const readback=verified==='exact_server_readback'&&receipt.readback?.thread_id===thread_id&&Number.isSafeInteger(receipt.readback.floor)&&receipt.readback.floor>0?{floor:receipt.readback.floor}:{}
   let url
   if(action.platform==='tieba'&&thread_id){
@@ -106,7 +118,8 @@ function projectAction(store,row,textLimit){
   }else if(kind==='bilibili.dynamic'&&server_id)url='https://t.bilibili.com/'+server_id
   else if(object_type==='1'&&object_id)url='https://www.bilibili.com/video/av'+object_id
   else if(bvid)url='https://www.bilibili.com/video/'+bvid
-  const visible=verified&&typeof receipt.visible==='boolean'?receipt.visible:verified==='exact_server_readback'?true:undefined
+  const visibility=verified?(tiebaPublicationVisibilityFacts(kind,receipt)??
+    (typeof receipt.visible==='boolean'?{public_visible:receipt.visible}:verified==='exact_server_readback'?{public_visible:true}:{})):{}
   const stamp=metadata.created_at_is_import_time===true&&!validTime(metadata.source_created_at)?undefined:row.created_at
   const safeStatus=!verified&&['confirmed','completed'].includes(status)?'proof_missing':status
   return {
@@ -115,7 +128,8 @@ function projectAction(store,row,textLimit){
     ...(conversation?{conversation}:{}),...(target.bar?{bar:safeText(target.bar,120)}:{}),...(target.title?{title:safeText(target.title,180)}:{}),
     ...(thread_id?{thread_id}:{}),...(parent_post_id?{parent_post_id}:{}),...(sub_reply_id?{sub_reply_id}:{}),...readback,
     ...(object_id?{object_id,object_type}:{}),...(bvid?{bvid}:{}),...(asId(target.root_reply_id)?{root_reply_id:target.root_reply_id}:{}),...(asId(target.parent_reply_id)?{parent_reply_id:target.parent_reply_id}:{}),
-    ...(server_id?{server_id}:{}),...(verified?{confirmation:verified}:{}),...(visible!==undefined?{public_visible:visible}:{}),
+    ...(server_id?{server_id}:{}),...(verified?{confirmation:verified}:{}),...visibility,
+    ...(video?{media_type:'video',...(followup_required?{followup_required}:{})}:{}),
     ...(relationObserved?{state_verified:true}:{}),...(rejected&&Number.isSafeInteger(receipt.code)?{server_code:receipt.code}:{}),...(url?{url}:{}),...actionText(action,textLimit),
   }
 }
@@ -159,7 +173,7 @@ export function readNativeActionRecall({store,args={},context={},home_workspace_
     if(aid)constrain(`(${target('bvid')}=? OR (${target('object_type')}='1' AND ${target('object_id')}=?))`,args.bvid,aid)
     else equal(target('bvid'),args.bvid)
   }
-  if(args.body_contains!==undefined)constrain('instr(a.body,?)>0',args.body_contains)
+  if(args.body_contains!==undefined)constrain('instr(('+recalledBody+'),?)>0',args.body_contains)
   if(args.after_ms!==undefined)constrain(occurrence+'>=?',args.after_ms)
   if(args.before_ms!==undefined)constrain(occurrence+'<=?',args.before_ms)
   if(args.result==='draft'||args.result==='cancelled')equal('a.status',args.result)
@@ -193,9 +207,9 @@ function tiebaSelfReceiptItem(store,row,{account_uid,bar,peer_uid,include_body,o
   if(authors.some(value=>value!==account_uid))return null
   const parentIds=meaningful([coordinates.post_id,proof.parent_post_id,readback.parent_post_id]),parent_post_id=asId(parentIds[0])
   const subReplyIds=meaningful([coordinates.sub_reply_id,proof.parent_sub_reply_id,readback.parent_sub_reply_id]),parent_sub_reply_id=asId(subReplyIds[0])
-  const hidden=[proof.visible,readback.visible].some(value=>value===false||value===0)
+  const hasRestrictionHint=[proof.visible,readback.visible].some(value=>value===false||value===0)
   if(parentIds.some(value=>value!==parent_post_id)||subReplyIds.some(value=>value!==parent_sub_reply_id)||
-    parent_sub_reply_id&&!parent_post_id||post_id===parent_post_id||post_id===parent_sub_reply_id||hidden!==unseen)return null
+    parent_sub_reply_id&&!parent_post_id||post_id===parent_post_id||post_id===parent_sub_reply_id||hasRestrictionHint!==unseen)return null
   if(peerHistory&&(!meaningful([proof.thread_id,readback.thread_id]).length||
     parent_post_id&&!meaningful([proof.parent_post_id,readback.parent_post_id]).length||
     parent_sub_reply_id&&!meaningful([proof.parent_sub_reply_id,readback.parent_sub_reply_id]).length))return null
@@ -213,8 +227,9 @@ function tiebaSelfReceiptItem(store,row,{account_uid,bar,peer_uid,include_body,o
   if(peer_uid&&recipient!==peer_uid)return null
   const body=Buffer.from(row.raw_body)
   if(createHash('sha256').update(body).digest('hex')!==row.body_digest||readback.body_sha256!==undefined&&readback.body_sha256!==row.body_digest)return null
-  if(unseen)return {kind:row.kind,thread_id,at:row.at,result:'accepted_not_visible'}
-  const publishedText=include_body?body.toString('utf8'):undefined
+  if(unseen)return {kind:row.kind,thread_id,at:row.at,result:'publication_visibility_unverified',platform_visibility_hint:false}
+  const video=row.kind==='tieba.post'&&!!coordinates.video_asset_id
+  const publishedText=include_body?(video?coordinates.title??'':body.toString('utf8')):undefined
   let bodyPage
   if(publishedText!==undefined){
     // Apply redaction before slicing so a credential cannot spill across pages.
@@ -227,6 +242,7 @@ function tiebaSelfReceiptItem(store,row,{account_uid,bar,peer_uid,include_body,o
   return {kind:row.kind,bar:safeText(forum,120),...(title?{title}:{}),thread_id,post_id,
     ...(parent_post_id?{parent_post_id}:{}),...(recipient?{peer_uid:recipient}:{}),at:row.at,confirmation,
     url:'https://tieba.baidu.com/p/'+thread_id+(anchor?'?pid='+anchor:''),...bodyPage,
+    ...(video?{media_type:'video',...(proof.followup_required===true?{followup_required:true}:{})}:{}),
     ...(peerHistory?{parent_sub_reply_id:parent_sub_reply_id??null,total_chars:publishedText?.length??0}:{})}
 }
 
@@ -256,10 +272,12 @@ function* iterateTiebaSelfReceipts({store,args={},account_uid,bar,through_at,rec
   if(peers)constrain(`a.kind='tieba.reply' AND (${observedRecipients.map(field=>`NULLIF(${field},'') IS NOT NULL`).join(' OR ')})`)
   if(thread_id)constrain(thread+'=?',thread_id)
   if(post_id)constrain(receipt('server_id')+'=?',post_id)
-  if(peer_uid)constrain(`(${observedRecipients.map(field=>field+'=?').join(' OR ')})`,peer_uid,peer_uid,peer_uid)
+  // Match the first nonempty recipient in the same order as tiebaSelfReceiptItem.
+  // That function still checks conflicting IDs, mention ownership and the receipt.
+  if(peer_uid)constrain(`COALESCE(NULLIF(${observedRecipients[0]},''),NULLIF(${observedRecipients[1]},''),${observedRecipients[2]})=?`,peer_uid)
   if(title!==undefined)constrain(target('title')+'=?',title)
   if(kind)constrain('a.kind=?',kind)
-  if(body_contains!==undefined)constrain('instr(a.body,?)>0',body_contains)
+  if(body_contains!==undefined)constrain('instr(('+recalledBody+'),?)>0',body_contains)
   if(before_at!==undefined)constrain(`${tiebaReceiptAt}<?`,before_at)
   const priority=priority_thread_id?`CASE WHEN ${thread}=? AND COALESCE(${target('post_id')},${receipt('parent_post_id')},${receipt('readback.parent_post_id')},'')=? THEN 0 ELSE 1 END,`:''
   if(priority)params.push(priority_thread_id,priority_parent_id??'')
@@ -303,7 +321,7 @@ export function readNativeTiebaSelfRecall({store,args={},account_uid,bar,through
     if(!include_body||!(post_id||thread_id&&kind==='tieba.post'))throw new Error('翻页请指定已发表楼层，或用帖号和 tieba.post 精确选择主题，并开启 include_body')
     if(offset!==undefined&&!validTime(offset)||max_chars!==undefined&&(!Number.isSafeInteger(max_chars)||max_chars<1||max_chars>1800))throw new Error('正文翻页范围无效')
   }
-  if(include_unseen&&body_contains!==undefined)throw new Error('不可见回执只提供状态，不能搜索正文')
+  if(include_unseen&&body_contains!==undefined)throw new Error('可见性未核验的回执只提供状态，不能搜索正文')
   if(after_ms!==undefined&&!validTime(after_ms)||before_ms!==undefined&&!validTime(before_ms)||after_ms!==undefined&&before_ms!==undefined&&after_ms>before_ms)throw new Error('操作时间范围无效')
   if(title!==undefined)rawText(title,'标题',180,true)
   if(body_contains!==undefined)rawText(body_contains,'正文片段',200,true)

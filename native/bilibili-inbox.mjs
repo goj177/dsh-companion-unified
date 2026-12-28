@@ -36,12 +36,18 @@ export function normalizeLiveMessage(row,{websocket=false}={}){
   const fingerprint='observation:'+hash(JSON.stringify([uid,time.source_at??time.source_time_raw,text]));return {...liveTargets(row,row.extra),key:server_id||fingerprint,fingerprint,server_id,uid,name:cleanSourceText(row.nickname,200),text,...time}
 }
 export function ownerUids(service){const owner=service._settings().config.sharing?.owner_entity_id;return service.store.listPlatformIdentities({namespace:'bilibili',role:'owner',...(owner?{entity_id:owner}:{}),limit:100}).map(row=>row.platform_uid)}
-export async function readDirectHistory(service,{talker_uid,checkpoint,max_pages=10}={}){
+export async function readDirectHistory(service,{talker_uid,checkpoint,max_pages=10,cred,account_uid}={}){
   talker_uid=biliId(talker_uid);if(!Number.isSafeInteger(max_pages)||max_pages<1||max_pages>10)throw new BilibiliError('私信分页上限无效',{code:'invalid_input'})
   const rows=[],seen=new Set();let cursor='0'
   for(let page=0;page<max_pages;page++){
-    const{data}=await service._get('/svr_sync/v1/svr_sync/fetch_session_msgs',{talker_id:talker_uid,session_type:1,size:30,begin_seqno:cursor},{host:DM,signed:true});if(!Array.isArray(data.messages))throw new BilibiliError('私信历史结构未确认，保留检查点',{code:'invalid_source'})
-    const batch=data.messages.map(normalizeDirectMessage);for(const row of batch)if(!seen.has(row.key)){seen.add(row.key);rows.push(row)}
+    const{data}=await service._get('/svr_sync/v1/svr_sync/fetch_session_msgs',{talker_id:talker_uid,session_type:1,size:30,begin_seqno:cursor},{host:DM,signed:true,...(cred?{cred}:{})});if(!Array.isArray(data.messages))throw new BilibiliError('私信历史结构未确认，保留检查点',{code:'invalid_source'})
+    const batch=data.messages.map(raw=>{
+      const row=normalizeDirectMessage(raw),recipient=raw.receiver_id??raw.receiver_uid
+      if(account_uid&&row.uid===talker_uid&&recipient!=null&&biliId(recipient)!==account_uid)
+        throw new BilibiliError('私信接收账号与当前认证会话不一致',{code:'account_mismatch'})
+      return row
+    })
+    for(const row of batch)if(!seen.has(row.key)){seen.add(row.key);rows.push(row)}
     if(!checkpoint?.baseline||batch.some(row=>later(checkpoint.last_timestamp_raw,row.timestamp_raw))||[0,'0',false].includes(data.has_more)||data.has_more===undefined&&batch.length<30)break
     const seqs=batch.filter(row=>row.seq).map(row=>BigInt(row.seq));if(!seqs.length)throw new BilibiliError('私信历史缺少可靠分页序号，未推进检查点',{code:'invalid_source'});const next=seqs.reduce((a,b)=>a<b?a:b).toString();if(next===cursor||cursor!=='0'&&BigInt(next)>=BigInt(cursor))throw new BilibiliError('私信分页没有前进，未推进检查点',{code:'invalid_source'});if(page===max_pages-1)throw new BilibiliError('私信积压超过本次上限，未推进检查点',{code:'backlog_limit'});cursor=next
   }
@@ -49,19 +55,26 @@ export async function readDirectHistory(service,{talker_uid,checkpoint,max_pages
   const withdrawn=new Set(rows.filter(row=>row.type===5).map(row=>row.withdrawn_key)),boundary=checkpoint?.last_timestamp_raw??'0',keys=new Set(checkpoint?.last_keys??[])
   return {rows,messages:rows.filter(row=>row.type===1&&row.uid===talker_uid&&!withdrawn.has(row.key)&&(later(row.timestamp_raw,boundary)||row.timestamp_raw===boundary&&!keys.has(row.key)))}
 }
-export async function pollDirectMessages(service,state,policy){
+export async function pollDirectMessages(service,state,policy,{cred,account_uid,assert_current}){
+  assert_current()
   const scope=policy.dm_scope??'owner',owners=ownerUids(service);let targets
   if(scope==='owner')targets=owners
   else if(scope==='allowlist')targets=(policy.dm_allowed_uids??[]).map(uid=>biliId(uid))
-  else if(scope==='all'){const{data}=await service._get('/session_svr/v1/session_svr/get_sessions',{session_type:4,group_fold:0,unfollow_fold:0,sort_rule:2,size:100,build:0,mobi_app:'web'},{host:DM});if(data.has_more&&data.has_more!=='0')throw new BilibiliError('私信会话超过本次持久检查点上限，请明确允许名单',{code:'backlog_limit'});targets=(data.session_list??[]).filter(row=>Number(row.session_type)===1&&!Number(row.system_msg_type??0)).map(row=>biliId(row.talker_id))}
+  else if(scope==='all'){const{data}=await service._get('/session_svr/v1/session_svr/get_sessions',{session_type:4,group_fold:0,unfollow_fold:0,sort_rule:2,size:100,build:0,mobi_app:'web'},{host:DM,cred});if(data.has_more&&data.has_more!=='0')throw new BilibiliError('私信会话超过本次持久检查点上限，请明确允许名单',{code:'backlog_limit'});targets=(data.session_list??[]).filter(row=>Number(row.session_type)===1&&!Number(row.system_msg_type??0)).map(row=>biliId(row.talker_id))}
   else throw new BilibiliError('私信范围设置无效',{code:'invalid_input'})
   const unique=[...new Set(targets)];if(unique.length>100)throw new BilibiliError('本次私信会话过多，保持检查点',{code:'backlog_limit'})
   if(scope==='owner'&&!unique.length)return {queued:0,observed:0,reason:'尚未绑定明确B站主人UID'}
   let queued=0,observed=0,seeded=0
-  for(const uid of unique){const prior=state.value.dm_sessions.find(row=>row.talker_uid===uid),history=await readDirectHistory(service,{talker_uid:uid,checkpoint:prior}),seed=!prior?.baseline&&policy.dm_seed_on_start!==false;observed+=history.messages.length
-    if(!seed)for(const row of history.messages){const delivery=await service._incoming({channel:'dm',key:row.key,uid,name:'',body:row.text,conversation_id:'dm:'+uid,source_at:null,source_time_raw:row.timestamp_raw,target:{channel:'dm',recipient_uid:uid},visibility:'conversation'});if(delivery?.duplicate!==true)queued++}
+  for(const uid of unique){
+    assert_current()
+    if(uid===account_uid)continue
+    const prior=state.value.dm_sessions.find(row=>row.talker_uid===uid),history=await readDirectHistory(service,{talker_uid:uid,checkpoint:prior,cred,account_uid}),seed=!prior?.baseline&&policy.dm_seed_on_start!==false
+    assert_current()
+    observed+=history.messages.length
+    if(!seed)for(const row of history.messages){const delivery=await service._incoming({channel:'dm',key:row.key,uid,name:'',body:row.text,conversation_id:'dm:'+uid,source_at:null,source_time_raw:row.timestamp_raw,target:{channel:'dm',recipient_uid:uid},visibility:'conversation',private_source:{account_uid,assert_current}});if(delivery?.duplicate!==true)queued++}
     else seeded+=history.messages.length
     const last=history.rows.at(-1),last_timestamp_raw=last?.timestamp_raw??prior?.last_timestamp_raw??'0',last_keys=history.rows.filter(row=>row.timestamp_raw===last_timestamp_raw).map(row=>row.key)
+    assert_current()
     const next={talker_uid:uid,baseline:true,last_timestamp_raw,last_keys:last_keys.length?last_keys.slice(-200):prior?.last_keys??[],last_polled_at:service._now()};state.value.dm_sessions=state.value.dm_sessions.filter(row=>row.talker_uid!==uid).concat(next);service._saveInboxState(state)
   }
   return {queued,observed,seeded}

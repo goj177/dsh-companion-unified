@@ -89,7 +89,8 @@ export function manualPlatformRoundWindow(store,platform,previous={}) {
   const since=previous.since??store.now()
   const initial=previous.initial??store.db.prepare(select+' AND created_at>=? ORDER BY created_at DESC LIMIT 1')
     .get(platform,since-86400000)?.id??''
-  const current=store.db.prepare(select+' AND (id=? OR updated_at>=?) ORDER BY updated_at DESC LIMIT 12').all(platform,initial,since).reverse()
+  const current=store.db.prepare(select+' AND updated_at>=? UNION ALL '+select+
+    ' AND id=? AND updated_at<? ORDER BY updated_at DESC LIMIT 12').all(platform,since,platform,initial,since).reverse()
   const active=new Set(current.map(task=>task.id))
   const recorded=new Set((previous.recorded??[]).filter(id=>active.has(id.split(':manual:')[0])))
   const entries=[]

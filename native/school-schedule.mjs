@@ -3,11 +3,12 @@ import {enrollSchoolCard, runSchoolVisit, savedSchoolCard, schoolCard} from './s
 
 const SOURCE='native_school_schedule'
 const TITLE='托儿所 · 定时回园'
-const PROMPT='回大肥鱼托儿所查看一次。欧鲸鲸插件根据本条日程的投递回执执行回园，处理当节课和点名消息。'
-const LEGACY_PROMPT='每半小时回大肥鱼托儿所查看一次。欧鲸鲸插件根据本条日程的投递回执执行回园，处理当节课和点名消息。'
+const PROMPT='回托儿所查看一次。欧鲸鲸插件根据本条日程的投递回执执行回园，处理当节课和点名消息。'
+const LEGACY_PROMPT='每半小时回托儿所查看一次。欧鲸鲸插件根据本条日程的投递回执执行回园，处理当节课和点名消息。'
 const DEFAULT_INTERVAL=1800
-const isCurrentSchoolTask=task=>task?.kind==='every'&&task.title===TITLE&&task.prompt===PROMPT
-const isSchoolTask=task=>isCurrentSchoolTask(task)||task?.kind==='every'&&task.prompt===LEGACY_PROMPT
+const priorPrompt=(value,digest)=>typeof value==='string'&&hash(value)===digest
+const isCurrentSchoolTask=task=>task?.kind==='every'&&task.title===TITLE&&(task.prompt===PROMPT||priorPrompt(task.prompt,'3b296a3af013013f6e0ef1f5a3c78991a64c06558fb60cd50087e2e3c02c008d'))
+const isSchoolTask=task=>isCurrentSchoolTask(task)||task?.kind==='every'&&(task.prompt===LEGACY_PROMPT||priorPrompt(task.prompt,'a79401466cc534163aab8ffec1ff2a621895fb0edd4ad2f6e13491eac1bb27e0'))
 const hash=text=>createHash('sha256').update(text).digest('hex')
 const sidOf=agent=>agent?.session?.id??agent?.session?.header?.id
 
@@ -17,7 +18,9 @@ export class NativeSchoolSchedule {
   }
   get available(){return typeof this.runtime_root==='string'&&!!this.schedule()?.catalog}
   grant(){
-    const saved=this.store.db.prepare("SELECT metadata_json FROM journal_events WHERE source_type=? AND (event_key=? OR event_key LIKE ?) ORDER BY rowid DESC LIMIT 1").get(SOURCE,SOURCE+':grant',SOURCE+':grant:%')
+    const saved=this.store.db.prepare(`SELECT metadata_json FROM journal_events WHERE +source_type=?
+      AND (event_key=? OR (event_key>=? AND event_key<?)) ORDER BY rowid DESC LIMIT 1`)
+      .get(SOURCE,SOURCE+':grant',SOURCE+':grant:',SOURCE+':grant;')
     return saved&&JSON.parse(saved.metadata_json)
   }
   savedInterval(){return this.store.getDocument('settings')?.value.school?.interval_seconds??DEFAULT_INTERVAL}
@@ -109,10 +112,10 @@ export class NativeSchoolSchedule {
       const messages=payload.messages??[]
       const reminder=messages.find(message=>message.source?.kind==='schedule'&&Array.isArray(message.content)&&
         message.content.some(block=>block.type==='text'&&typeof block.text==='string'&&
-          (block.text.includes(PROMPT)||block.text.includes(LEGACY_PROMPT))&&block.text.includes(JSON.stringify(grant.id))))
+          block.text.includes(PROMPT.slice(1))&&block.text.includes(JSON.stringify(grant.id))))
       if(!reminder)return next()
       const task=await this.schedule().view({id:grant.id})
-      if(task?.target?.sessionId!==sidOf(payload.agent))return next()
+      if(task?.target?.sessionId!==sidOf(payload.agent)||!isSchoolTask(task)||!reminder.content.some(block=>block.type==='text'&&block.text?.includes(task.prompt)))return next()
       // The scheduler has its own durable receipt. The companion's pulse does
       // the work from that receipt and the reminder need not call a model.
       return {kind:'reject'}

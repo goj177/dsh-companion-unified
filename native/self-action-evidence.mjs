@@ -1,4 +1,4 @@
-import {nativeActionConfirmation,nativeRecentTiebaSelfReceipts,readNativeActionRecall,readNativeTiebaSelfRecall} from './action-recall.mjs'
+import {nativeActionConfirmation,nativeRecentTiebaSelfReceipts,readNativeActionRecall,readNativeTiebaSelfRecall,tiebaPublicationVisibilityFacts} from './action-recall.mjs'
 import {NativeOutbox} from './outbox.mjs'
 import {nativeReplyFeedbackParent} from './reply-feedback.mjs'
 import {maskSpeechText} from './speech-core.mjs'
@@ -38,7 +38,7 @@ function queryIntent(query){
   const wording=maskSpeechText(query.replace(/^\[(?:引用|回复)\]\s*/u,'')).text.normalize('NFKC').trim()
   const question=/[?？]|(?:有没有|是否|是不是|没[有成功成]|过吗|了吗|了没|了没有|成没成|没回|没发|没点|真(?:的|没)|怎么(?:没|还没)|做了什么|干了什么|发了什么|回了什么|点了什么|你.{0,10}(?:说过|说已经|说你|自称))/u
   const kinds=[...new Set(queryKinds.flatMap(([pattern,items])=>pattern.test(wording)?items:[]))]
-  if(!question.test(wording)||!kinds.length&&!/(?:你|大肥鱼|欧鲸鲸).{0,16}(?:做了|干了|执行了).{0,6}(?:什么|哪些|哪几件)/u.test(wording))return null
+  if(!question.test(wording)||!kinds.length&&!/(?:你|助手|欧鲸鲸).{0,16}(?:做了|干了|执行了).{0,6}(?:什么|哪些|哪几件)/u.test(wording))return null
   return {kinds:kinds.length?kinds:actionKinds,wording}
 }
 
@@ -76,10 +76,13 @@ function actionFact(store,action,{include_coordinates=false,private_channel=fals
   if(result==='not_executed'&&['confirmed','unknown'].includes(status))label='缺少可核验的提交记录，无法确认是否执行'
   if(result==='state_verified'&&kind==='bilibili.like')label=receipt.like?'当前状态已点赞，无本次操作回执':'当前状态未点赞，无本次操作回执'
   if(result==='state_verified'&&kind==='bilibili.coin')label='当前投币状态已核对，无本次操作回执'
+  if(result==='confirmed'&&kind==='tieba.post'&&target.video_asset_id&&receipt.followup_required===true)
+    label='视频主题已确认，原稿正文或艾特仍待发表'
   if(result==='state_verified'&&kind==='tieba.sign')label='官方显示已签到，这次未重复提交'
   const record_status=!verified&&status==='confirmed'?'unverified':status
   const report={action_id:action.id,kind,status:result,record_status,label}
-  if(result==='confirmed'&&receipt.visible===false)report.public_visible=false
+  if(result==='confirmed')Object.assign(report,tiebaPublicationVisibilityFacts(kind,receipt)??
+    (receipt.visible===false?{public_visible:false}:{}))
   if(result==='confirmed'&&!private_channel&&serverId(receipt.server_id))report.receipt_id=receipt.server_id
   if(include_coordinates)Object.assign(report,publicCoordinates(action))
   if(verification){
@@ -225,7 +228,7 @@ function ownerHistory(store,context,home_workspace_id,query,now,intent){
 export function renderNativeSelfActionEvidence(value,maxChars=640){
   if(!value)return ''
   const none=value.status==='not_executed'?'当前已核验的任务尚未执行该操作。不要推断其他轮次。':value.status==='no_matching_receipt'?'已查范围内没有匹配回执。需要时用 companion_read 的 system/action_recall 进一步按准确目标核对。':''
-  const header='【本鱼操作核对】只按这一范围的回执描述已完成的操作。聊天、自述、草稿与排队都不算做过。'
+  const header='【本人操作核对】只按这一范围的回执描述已完成的操作。聊天、自述、草稿与排队都不算做过。'
   if(none)return header.length+none.length+1<=maxChars?header+' '+none:''
   const operations=[]
   for(const {action_id,verification_target,...operation} of value.operations){

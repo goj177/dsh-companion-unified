@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto'
+import {redactText} from './memory-rules.mjs'
 
 export const workflowCatalogModules=Object.freeze(['qq','tieba','bilibili','general'])
 
@@ -155,14 +156,45 @@ function checkedData(value,schema,fail){
   return result
 }
 
-/** Validate a single offline tool specification plus synthetic, discriminating verification cases. */
+function normalizeAccess(access,inputSchema){
+  const result=Object.fromEntries(entries(access,2,badSpec))
+  require(Object.keys(result).every(key=>key==='reads'||key==='save_result')&&
+    (result.save_result===undefined||result.save_result===true),badSpec)
+  if(result.reads!==undefined){
+    result.reads=array(result.reads,3,badSpec).map(read=>{
+      const {kind,id,input_field}=exactObject(read,['kind','id','input_field'],badSpec)
+      const validId=typeof id==='string'&&((kind==='bilibili_video'&&/^BV[0-9A-Za-z]{10}$/.test(id))||
+        (kind==='text_asset'&&/^asset:[a-f0-9]{64}$/.test(id))||
+        (kind==='bilibili_search'&&text(id,120)&&id.length>0&&id===id.trim()&&!/[\0\r\n]/u.test(id)&&
+          !/https?:\/\//iu.test(id)&&redactText(id)===id))
+      require(validId&&
+        typeof input_field==='string'&&Object.hasOwn(inputSchema.properties,input_field)&&
+        inputSchema.properties[input_field].type==='string'&&inputSchema.required?.includes(input_field),badSpec)
+      return {kind,id,input_field}
+    }).sort((a,b)=>a.input_field<b.input_field?-1:a.input_field>b.input_field?1:0)
+    require(result.reads.length>0&&new Set(result.reads.map(read=>read.input_field)).size===result.reads.length,badSpec)
+  }
+  require(result.reads?.length||result.save_result===true,badSpec)
+  return result
+}
+
+export function workflowToolAccessLabels(access){
+  if(!access)return []
+  const labels={bilibili_video:'访客读取 B 站公开视频',bilibili_search:'访客搜索 B 站公开视频，关键词',text_asset:'读取已登记文本素材'}
+  return [...(access.reads??[]).map(read=>`${labels[read.kind]} ${read.id}`),
+    ...(access.save_result===true?['将这次结果保存为仅主人可见的 JSON 素材']:[])]
+}
+
+/** Validate an offline tool and the separate, owner-approved host access it can request. */
 export function validateWorkflowToolSpec(spec){
-  const result=exactObject(spec,['name','description','inputSchema','outputSchema','fixtures'],badSpec)
+  const required=['name','description','inputSchema','outputSchema','fixtures']
+  const result=exactObject(spec,Object.hasOwn(spec??{},'access')?[...required,'access']:required,badSpec)
   require(text(result.name,48)&&TOOL_NAME.test(result.name)&&property(result.name)&&result.name!=='compare_thread_text',badSpec)
   require(text(result.description,480)&&result.description.trim().length>0,
     ()=>error('mcp_spec_invalid','MCP 工具说明必填，UTF-8 长度最多 480 字节。'))
   result.inputSchema=rootSchema(result.inputSchema)
   result.outputSchema=rootSchema(result.outputSchema)
+  if(Object.hasOwn(result,'access'))result.access=normalizeAccess(result.access,result.inputSchema)
   const badFixture=()=>error('mcp_spec_invalid','MCP 验证样例须包含不同的合成输入及其不同的预期结果，并符合输入输出契约。')
   result.fixtures=array(result.fixtures,6,badFixture).map(item=>{
     const {input,expected}=exactObject(item,['input','expected'],badFixture)
@@ -177,6 +209,15 @@ export function validateWorkflowToolSpec(spec){
 
 export function validateWorkflowToolInput(spec,input){
   return checkedData(input,rootSchema(spec?.inputSchema),badInput)
+}
+
+export function validateWorkflowToolCallerInput(spec,input){
+  const reads=spec.access?.reads
+  if(!reads?.length)return validateWorkflowToolInput(spec,input)
+  const reserved=new Set(reads.map(read=>read.input_field))
+  const {properties,required,...schema}=spec.inputSchema
+  return checkedData(input,{...schema,properties:Object.fromEntries(Object.entries(properties).filter(([key])=>!reserved.has(key))),
+    required:required.filter(key=>!reserved.has(key))},badInput)
 }
 
 export function validateWorkflowToolOutput(spec,output){

@@ -11,6 +11,7 @@ import { MEMORY_LEVELS, MEMORY_TYPES, ENTITY_TYPES, VISIBILITIES, SOURCE_TYPES, 
   sourceDescriptor,receiptDescriptor,classifyEvidence,canonicalEvidenceRank,contextOf,visible,compareText,directlySupports,searchTerms,
   searchScore,page,evidenceLabel,entryLabel,uncertain } from './memory-rules.mjs'
 
+import {journalCandidateIndex} from './journal-search-index.mjs'
 const ENTRY_TEXT = ['subject','predicate','object','content','title','project','goal','reason','subcategory','source_session_id']
 const EVIDENCE_TEXT = ['text','ref','source_time_raw']
 const select = (table, columns) => `SELECT ${table}.*,${columns.map(key=>`CAST(${table}.${key} AS BLOB) AS bytes_${key}`).join(',')} FROM ${table}`
@@ -72,9 +73,13 @@ export class NativeMemory {
     if(!(store instanceof NativeStore))throw new Error('NativeMemory只接收NativeStore实例，不能接收路径、数据库或旧reader')
     fields(options,['now'],'NativeMemory选项')
     if(options.now!==undefined&&typeof options.now!=='function')throw new Error('NativeMemory时钟必须为函数')
-    store._open();this.store=store;this.now=options.now??store.now
+    store._open();this.store=store;this.now=options.now??store.now;this.journalMatches=new Map()
     if(!hooks.has(store.db)) {
-      store.db.function('companion_memory_match',{deterministic:true},(bytes,query)=>searchScore(Buffer.from(bytes??[]).toString('utf8'),searchTerms(query)))
+      let lastQuery,terms
+      store.db.function('companion_memory_match',{deterministic:true},(bytes,query)=>{
+        if(query!==lastQuery){terms=searchTerms(query);lastQuery=query}
+        return bytes?.length?searchScore(Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength).toString('utf8'),terms):0
+      })
       hooks.add(store.db)
     }
   }
@@ -438,6 +443,50 @@ export class NativeMemory {
     const value=text.toLowerCase(),indices=terms.filter(Boolean).sort((a,b)=>b.length-a.length).map(term=>value.indexOf(term)).filter(index=>index>=0)
     return Math.max(0,(indices[0]??0)-100)
   }
+  // Both source tables are append-only. Cache only row keys, times and lexical scores.
+  // Access policy, effective receipts, linked memory states and snippets are read live.
+  _journalMatches(table,q,cacheable,dialogue=false){
+    if(!q.terms.length||!cacheable)return null
+    const indexSource=dialogue?'dialogue':table
+    const key=indexSource+'\0'+q.query,db=this.store.db
+    const high=db.prepare('SELECT max(rowid) AS n FROM '+table).get().n??0
+    let cached=this.journalMatches.get(key)
+    if(!cached||high<cached.high)cached={high:0,values:[]}
+    if(cached.values&&high>cached.high){
+      const score='companion_memory_match(CAST(text AS BLOB),?)'
+      // For BMP Han-only terms normalization cannot create a new occurrence.
+      const han=q.terms.every(term=>/^[\u3400-\u9fff]+$/u.test(term))
+      const parts=han||dialogue?q.terms.filter(term=>!q.terms.some(other=>other!==term&&term.includes(other))):[]
+      const rawParts=han?parts:[]
+      const prefilter=rawParts.length?' AND ('+rawParts.map(()=>'instr(text,?)>0').join(' OR ')+')':''
+      const indexed=journalCandidateIndex(this.store)?.candidates(indexSource,parts,cached.high,high)
+      const capacity=dialogue?65536:4096,limit=capacity+1-cached.values.length
+      const newer=indexed?.ids.length?db.prepare('SELECT r.rowid AS n,r.source_at,'+score+' AS score FROM json_each(?) AS candidate CROSS JOIN '+table+' AS r ON r.rowid=candidate.value WHERE '+score+'>0 LIMIT ?')
+        .all(q.query,JSON.stringify(indexed.ids),q.query,limit):[]
+      const after=indexed?.high??cached.high
+      if(after<high&&newer.length<limit){
+        const messages=dialogue?" AND direction IN ('in','out') AND kind<>'receipt'":''
+        const tail=db.prepare('SELECT rowid AS n,source_at,'+score+' AS score FROM '+table+
+          " WHERE rowid>? AND rowid<=?"+messages+" AND text<>''"+prefilter+' AND '+score+'>0 LIMIT ?')
+        newer.push(...tail.all(q.query,after,high,...rawParts,q.query,limit-newer.length))
+      }
+      const values=newer.length>=limit?null:cached.values
+      if(values&&newer.length){
+        for(const row of newer)values.push([row.n,row.score,row.source_at??0])
+        if(dialogue)values.sort((a,b)=>b[1]-a[1]||b[2]-a[2])
+      }
+      cached={high,values}
+    }
+    this.journalMatches.delete(key);this.journalMatches.set(key,cached)
+    let total=0
+    for(const entry of this.journalMatches.values())total+=entry.values?.length??0
+    while(this.journalMatches.size>16||total>65536){
+      const first=this.journalMatches.keys().next().value
+      total-=this.journalMatches.get(first).values?.length??0
+      this.journalMatches.delete(first)
+    }
+    return cached.values
+  }
   /** A deliberate raw-history request includes pending/failed records but labels
    * them. It does not promote them into current semantic facts. */
   searchJournal(input = {}, trusted_context = {}) {
@@ -449,31 +498,76 @@ export class NativeMemory {
     if(input.event_type!==undefined)choice(input.event_type,['interaction','experience','mood','log','diary','report','learning','notification','platform_read'],'event_type')
     if(input.status!==undefined)rawText(input.status,'status',80,true)
     if(!q.terms.length&&q.since===undefined&&q.until===undefined&&input.conversation_id===undefined)return noResult('请提供关键词、会话或时间范围，不会整库注入原文。')
-    const all=[]
-    if(input.source!=='journal'&&input.event_type===undefined) {
-      const {conditions,parameters}=this._conditions(input,q,{table:'evidence',text:'text'})
-      for(const key of ['kind','direction'])if(input[key]!==undefined){conditions.push('evidence.'+key+'=?');parameters.push(input[key])}
-      conditions.push("kind<>'receipt'")
-      const rows=this.store.db.prepare(EVIDENCE_SELECT+' WHERE '+conditions.join(' AND ')+' ORDER BY source_at DESC,id').all(...parameters).map(evidenceRow)
-      for(const original of rows){const row=this._effectiveEvidence(original.id);if(this._canEvidence(row,context)&&(input.status===undefined||row.status===input.status))all.push({id:row.id,source:'evidence',platform:row.platform,conversation_id:row.conversation_id,actor_entity_id:row.actor_entity_id,actor_uid:row.actor_uid,direction:row.direction,kind:row.kind,text:row.text,ref:row.ref,source_at:row.source_at,source_time_raw:row.source_time_raw,status:row.status,visibility:row.visibility,confirmation:row.confirmation,...this._evidenceDescription(row,context)})}
-    }
-    if(input.source!=='evidence'&&input.kind===undefined) {
-      const {conditions,parameters}=this._conditions(input,q,{table:'journal_events',text:'text'})
-      for(const key of ['event_type','direction','status'])if(input[key]!==undefined){conditions.push('journal_events.'+key+'=?');parameters.push(input[key])}
-      const projection=select('journal_events',['text','ref','source_time_raw'])
-      const rows=this.store.db.prepare(projection+(conditions.length?' WHERE '+conditions.join(' AND '):'')+' ORDER BY source_at DESC,id').all(...parameters).map(row=>decode(row,['text','ref','source_time_raw']))
-      for(const row of rows)if(this._canJournal(row,context))all.push({id:row.id,source:'journal',platform:row.platform,conversation_id:row.conversation_id,actor_entity_id:row.entity_id,actor_uid:row.actor_uid,direction:row.direction,event_type:row.event_type,text:row.text,ref:row.ref,source_at:row.source_at,source_time_raw:row.source_time_raw,status:row.status,visibility:row.visibility,label:row.status==='confirmed'?'带确认记录的经历；不独立证明正文事实':'经历/日志原始记事；不独立证明正文事实'})
-    }
-    all.sort((a,b)=>searchScore(b.text,q.terms)-searchScore(a.text,q.terms)||(b.source_at??0)-(a.source_at??0)||a.id.localeCompare(b.id))
-    const items=[],lines=[];let used=0
-    for(const row of all) {
-      if(items.length>=q.limit)break
-      const prefix='['+row.label+' '+row.id+'] ',room=q.max_chars-used-prefix.length-(lines.length?1:0)
-      if(room<12)break
-      const chunk=page(row.text,{offset:this._matchOffset(row.text,q.terms),max_chars:Math.min(room,520)})
-      items.push({...row,...chunk,untrusted:true});const line=prefix+chunk.text;lines.push(line);used+=line.length+(lines.length>1?1:0)
-    }
-    return {items,text:lines.join('\n')||'没有符合权限与时间范围的来源或经历记录。',abstained:!items.length,untrusted:true}
+    const cacheable=!this.store._depth
+    return this.store.readSnapshot(()=>{
+      const all=[],db=this.store.db
+      const compare=(a,b)=>b.score-a.score||(b.source_at??0)-(a.source_at??0)||a.id.localeCompare(b.id)
+      const load=(table,source)=>{
+        const dialogue=source==='evidence'&&['in','out'].includes(input.direction)
+        const matches=this._journalMatches(table,q,cacheable,dialogue)
+        if(matches?.length===0)return
+        const {conditions,parameters}=this._conditions(input,{...q,terms:[]},{table})
+        const filters=source==='evidence'?['kind','direction']:['event_type','direction','status']
+        for(const key of filters)if(input[key]!==undefined){conditions.push(table+'.'+key+'=?');parameters.push(input[key])}
+        if(source==='evidence')conditions.push("kind<>'receipt'")
+        if(context.history_since){conditions.push('source_at>=?');parameters.push(context.history_since)}
+        if(!context.owner_authorized){
+          conditions.push("(visibility='public' OR (visibility='conversation' AND conversation_id<>'' AND platform=? AND conversation_id=?))")
+          parameters.push(context.platform??'',context.conversation_id??'')
+        }else if(!context.include_secret)conditions.push("visibility<>'secret'")
+        let from=table,score='0',prefix=[]
+        if(matches){
+          from="json_each(?) AS m CROSS JOIN "+table+" ON "+table+".rowid=json_extract(m.value,'$[0]')"
+          score="json_extract(m.value,'$[1]')"
+        }else if(q.terms.length){
+          score='companion_memory_match(CAST(text AS BLOB),?)'
+          prefix=[q.query];conditions.push("text<>''",'('+score+')>0');parameters.push(q.query)
+        }
+        const where=conditions.length?' WHERE '+conditions.join(' AND '):''
+        const sql='SELECT '+table+'.id,source_at,'+score+' AS score FROM '+from+where+' ORDER BY score DESC,coalesce(source_at,0) DESC'
+        const journal=source==='journal'?db.prepare(select('journal_events',['text','ref','source_time_raw'])+' WHERE id=?'):null
+        const statement=db.prepare(sql)
+        function* hits(){
+          if(!matches){yield* statement.iterate(...prefix,...parameters);return}
+          // Dialogue candidates are ordered before filtering. Only stop when
+          // the next page cannot beat a visible hit, including timestamp ties.
+          const step=dialogue?128:matches.length
+          for(let i=0;i<matches.length;i+=step){
+            const worst=all.length===q.limit?all.at(-1):null
+            if(dialogue&&worst&&(matches[i][1]<worst.score||matches[i][1]===worst.score&&matches[i][2]<(worst.source_at??0)))break
+            yield* statement.iterate(JSON.stringify(matches.slice(i,i+step)),...parameters)
+          }
+        }
+        for(const hit of hits()){
+          const worst=all.length===q.limit?all.at(-1):null
+          if(worst&&(hit.score<worst.score||hit.score===worst.score&&(hit.source_at??0)<(worst.source_at??0)))break
+          if(worst&&compare(hit,worst)>=0)continue
+          let item
+          if(source==='journal'){
+            const row=decode(journal.get(hit.id),['text','ref','source_time_raw'])
+            if(!this._canJournal(row,context))continue
+            item={id:row.id,source,platform:row.platform,conversation_id:row.conversation_id,actor_entity_id:row.entity_id,actor_uid:row.actor_uid,direction:row.direction,event_type:row.event_type,text:row.text,ref:row.ref,source_at:row.source_at,source_time_raw:row.source_time_raw,status:row.status,visibility:row.visibility,label:row.status==='confirmed'?'带确认记录的经历；不独立证明正文事实':'经历/日志原始记事；不独立证明正文事实'}
+          }else{
+            const row=this._effectiveEvidence(hit.id)
+            if(!this._canEvidence(row,context)||input.status!==undefined&&row.status!==input.status)continue
+            item={id:row.id,source,platform:row.platform,conversation_id:row.conversation_id,actor_entity_id:row.actor_entity_id,actor_uid:row.actor_uid,direction:row.direction,kind:row.kind,text:row.text,ref:row.ref,source_at:row.source_at,source_time_raw:row.source_time_raw,status:row.status,visibility:row.visibility,confirmation:row.confirmation,...this._evidenceDescription(row,context)}
+          }
+          all.push({...item,score:hit.score});all.sort(compare)
+          if(all.length>q.limit)all.pop()
+        }
+      }
+      if(input.source!=='journal'&&input.event_type===undefined)load('evidence','evidence')
+      if(input.source!=='evidence'&&input.kind===undefined)load('journal_events','journal')
+      const items=[],lines=[];let used=0
+      for(const {score,...row} of all) {
+        if(items.length>=q.limit)break
+        const prefix='['+row.label+' '+row.id+'] ',room=q.max_chars-used-prefix.length-(lines.length?1:0)
+        if(room<12)break
+        const chunk=page(row.text,{offset:this._matchOffset(row.text,q.terms),max_chars:Math.min(room,520)})
+        items.push({...row,...chunk,untrusted:true});const line=prefix+chunk.text;lines.push(line);used+=line.length+(lines.length>1?1:0)
+      }
+      return {items,text:lines.join('\n')||'没有符合权限与时间范围的来源或经历记录。',abstained:!items.length,untrusted:true}
+    })
   }
   pendingConflicts(input = {}, trusted_context = {}) {
     this.store._open();fields(input,['limit','max_chars'],'待确认记忆');const context=contextOf(trusted_context)

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {createHash,randomUUID} from 'node:crypto'
 import {DatabaseSync,backup as sqliteBackup} from 'node:sqlite'
-import {NativeStore,NATIVE_DDL,NATIVE_TABLES,countOpenNativeStores} from './store.mjs'
+import {NativeStore,NATIVE_DDL,NATIVE_QUERY_INDEX_DDL,NATIVE_TABLES,countOpenNativeStores} from './store.mjs'
 import {NativeAssets,nativeResourceFiles} from './assets.mjs'
 import {NativeSecrets} from './secrets.mjs'
 import {NativeBudget} from './budget.mjs'
@@ -56,15 +56,28 @@ function writeFile(file,bytes,{replace=false,private_parent=true}={}){
 function listFiles(root){const files=[];const visit=prefix=>{for(const name of fs.readdirSync(path.join(root,prefix)).sort()){const relative=prefix?prefix+'/'+name:name,target=path.join(root,...relative.split('/')),stat=exists(target);if(stat.isSymbolicLink())throw failure('原生资料目录包含链接');if(stat.isDirectory()){physical(target,{directory:true,private_mode:true});visit(relative)}else{physical(target,{private_mode:true});files.push(relative)}}};visit('');return files}
 function strictJson(bytes){const text=bytes.toString('utf8');if(!Buffer.from(text).equals(bytes))throw failure('资料JSON编码无效');try{return JSON.parse(text)}catch{throw failure('资料JSON格式无效')}}
 const schemaRows=db=>db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all().map(row=>({...row,sql:row.sql?.replace(/\s+/g,' ').trim()}))
-let expectedSchema
-function trustedSchema(){if(!expectedSchema){const db=new DatabaseSync(':memory:');try{db.exec(NATIVE_DDL);expectedSchema=schemaRows(db)}finally{db.close()}}return expectedSchema}
+let expectedSchema,optionalIndexes
+function matchesTrustedSchema(db){
+  if(!expectedSchema){
+    const reference=new DatabaseSync(':memory:')
+    try{
+      reference.exec(NATIVE_DDL)
+      const required=schemaRows(reference)
+      reference.exec(NATIVE_QUERY_INDEX_DDL)
+      const names=new Set(required.map(row=>row.name))
+      optionalIndexes=new Set(schemaRows(reference).filter(row=>!names.has(row.name)).map(row=>encode(row)))
+      expectedSchema=encode(required)
+    }finally{reference.close()}
+  }
+  return encode(schemaRows(db).filter(row=>row.type!=='index'||!optionalIndexes.has(encode(row))))===expectedSchema
+}
 
 /** Validate the native DB before writable open; imported SQL cannot introduce extra views/triggers/indexes. */
 function validateDatabase(file){
   physical(file,{private_mode:true});const db=new DatabaseSync(file,{readOnly:true})
   try{
     db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;')
-    if(db.prepare('PRAGMA application_id').get().application_id!==NATIVE_APPLICATION_ID||db.prepare('PRAGMA user_version').get().user_version!==NATIVE_SCHEMA_VERSION||encode(schemaRows(db))!==encode(trustedSchema()))throw failure('只接受当前原生schema3资料，不接受旧格式或自定义SQL入口')
+    if(db.prepare('PRAGMA application_id').get().application_id!==NATIVE_APPLICATION_ID||db.prepare('PRAGMA user_version').get().user_version!==NATIVE_SCHEMA_VERSION||!matchesTrustedSchema(db))throw failure('只接受当前原生schema3资料，不接受旧格式或自定义SQL入口')
     const integrity=db.prepare('PRAGMA integrity_check').all();if(integrity.length!==1||Object.values(integrity[0])[0]!=='ok'||db.prepare('PRAGMA foreign_key_check').all().length)throw failure('原生数据库或引用关系校验失败')
     const counts=Object.fromEntries(NATIVE_TABLES.map(name=>[name,db.prepare('SELECT count(*) AS n FROM '+name).get().n]))
     for(const row of db.prepare('SELECT id,type,schema_id,schema_version,value_json FROM documents').iterate()){if(!identifier(row.id))throw failure('原生文档标识无效');validateDocument({...row,value:strictJson(Buffer.from(row.value_json))})}

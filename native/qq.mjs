@@ -10,6 +10,7 @@ import { NativeQQOfficialLogin, NativeQQOfficialTransport, officialQQAlias, offi
 import { NativeQQMedia } from './qq-media.mjs'
 import {NativeQQModeration,matchQQMembers} from './qq-moderation.mjs'
 import {NativeQQParticipation} from './qq-participation.mjs'
+import {isQQDrawingRequest,qqDrawingTextIsPrivate} from './qq-drawing.mjs'
 import {parseQQPublicationCommand,qqPublicationMatches} from './qq-publication.mjs'
 import {shareDeliveryCapability} from './sharing.mjs'
 import { isPlainObject,validateJson,stringifyJson } from './contracts.mjs'
@@ -57,6 +58,11 @@ function qqModelReply(value){
   // ordinary answer or user-requested draft can legitimately use those words.
   return drafting&&(analysis||planning)||analysis&&planning?'':reply
 }
+function qqDeliveryReport(value){
+  const line=value.normalize('NFKC').replace(/\s+/gu,'')
+  return /(?:当前QQ来源(?:仅可|只允许)问答|本轮QQ最终文字由同一会话自动投递|发送权限受限被拒绝|当前会话的普通文字会自动投递)/iu.test(line)||
+    /^(?:我)?(?:已(?:经)?(?:在群里|在群内|在当前群|在QQ群|在QQ里|在当前会话)?(?:回复|回|发出|发送|送达)(?:了|主人|成功)?|发送成功)(?:[,:。!]|$)/iu.test(line)
+}
 function forwardedQQContext(messages){
   const records=[]
   for(const item of Array.isArray(messages)?messages.slice(0,12):[]){
@@ -86,6 +92,8 @@ const QQ_FAREWELL_WINDOW_MS=120000
 const deferredSourceFields=['inbound_id','request_digest','session_id','conversation_id','actor_uid','evidence_id','account_uid','provider','turn_id','source_message_id']
 const originReminderId=/^event:[a-f0-9]{64}$/
 const deferredDispatchError=()=>Object.assign(new Error('QQ 原任务延期回执或来源已失效'),{code:'qq_deferred_inactive'})
+const deferredDispatchWaiting=()=>Object.assign(new Error('QQ 原任务正在等待续接结案'),{code:'qq_deferred_waiting'})
+const isDeferredSource=source=>isPlainObject(source)&&deferredSourceFields.every(key=>typeof source[key]==='string'&&source[key])
 
 function qqRhythmCue(value){
   // Match the whole message. A farewell plus a question still needs an answer.
@@ -153,9 +161,11 @@ export class NativeQQ {
     const activityHooks=['isControlledActivity','activityScope']
     if(activityHooks.some(key=>options.channel_workflow?.[key]!==undefined)&&
       activityHooks.some(key=>typeof options.channel_workflow[key]!=='function'))throw new Error('QQ自主活动工作流需要完整的可信同步接口')
-    const reminderHooks=['originReminderSource','deferred']
-    if(reminderHooks.some(key=>options.channel_workflow?.[key]!==undefined)&&
-      reminderHooks.some(key=>typeof options.channel_workflow[key]!=='function'))throw new Error('QQ 原任务延期需要完整的可信同步接口')
+    const {originReminderSource,originToolSource,deferred}=options.channel_workflow??{}
+    if([originReminderSource,originToolSource,deferred].some(callback=>callback!==undefined)&&
+      (typeof deferred!=='function'||[originReminderSource,originToolSource].every(callback=>callback===undefined)||
+       [originReminderSource,originToolSource].some(callback=>callback!==undefined&&typeof callback!=='function')))
+      throw new Error('QQ 原任务续接需要完整的可信同步接口')
     this.store=options.store;this.sessions=options.session_controller;this.memory=options.memory_runtime;this.now=options.now??this.store.now
     this.document_id=options.document_id??'qq';this.activity_document_id=options.activity_document_id??'activity';this.credentials=options.credentials;this.connection_factory=options.connection_factory??(config=>new NativeQQTransport(config))
     this.call_timeout_ms=options.call_timeout_ms??30000;this.logger=options.logger;this.command_handler=options.command_handler;this.before_send=options.before_send;if(options.local_moderation_source!==undefined&&typeof options.local_moderation_source!=='function')throw new Error('local_moderation_source必须为可信宿主函数');this.local_moderation_source=options.local_moderation_source
@@ -235,7 +245,7 @@ export class NativeQQ {
     if(!this.moduleEnabled())return this.status()
     const doc=this.settings()
     this.outbox.expire({platform:'qq'})
-    for(const row of this.store.db.prepare(SELECT+" WHERE kind='qq.session' AND status IN ('queued','running')").all().map(rowOf)){
+    for(const row of this.store.db.prepare(SELECT+" WHERE platform='qq' AND kind='qq.session' AND status IN ('queued','running')").all().map(rowOf)){
       if((await this.sessions.status?.({session_id:row.target.session_id}))?.busy!==true)this._updateJob(row.id,'unknown',{last_error:'原自主会话未被宿主确认仍在运行，不自动重放'})
     }
     const transport=doc.qq?.transport??{},mode=transport.mode??'reverse',provider=transport.provider??'onebot'
@@ -401,7 +411,7 @@ export class NativeQQ {
       const author=quote.user_id==null?'':uid(quote.user_id)
       const author_uid=sender&&author&&sender!==author?'':sender||author
       if(frame.message_type==='private'&&author_uid&&author_uid!==frame.actor_uid&&author_uid!==this.self_uid)return null
-      const speaker=!author_uid?'作者未核验':author_uid===this.self_uid?'大肥鱼（我）':author_uid===frame.actor_uid?'当前发言者先前说的话':'群里另一位发言者'
+      const speaker=!author_uid?'作者未核验':author_uid===this.self_uid?'助手（我）':author_uid===frame.actor_uid?'当前发言者先前说的话':'群里另一位发言者'
       const raw=typeof quote.raw_message==='string'?quote.raw_message:typeof quote.message==='string'?quote.message:''
       const content=redactText(segmentText(Array.isArray(quote.message)?quote.message:undefined,raw).slice(0,2000).toWellFormed())
       const exactScope=quote.message_id!=null&&quote.message_type===frame.message_type&&(frame.message_type==='private'||quote.group_id!=null)
@@ -409,12 +419,19 @@ export class NativeQQ {
     }catch{return null}
   }
   _bindings(){return this.store.db.prepare("SELECT id,revision,value_json FROM documents WHERE type='conversation_binding' AND json_extract(value_json,'$.platform')='qq'").all().map(row=>({id:row.id,revision:row.revision,value:JSON.parse(row.value_json)}))}
-  _binding(conversation_id){return this._bindings().find(row=>row.value.conversation_id===conversation_id&&!row.value.retired)}
+  _binding(conversation_id){
+    const row=this.store.db.prepare(`SELECT id,revision,value_json FROM documents WHERE type='conversation_binding'
+      AND json_extract(value_json,'$.platform')='qq' AND json_extract(value_json,'$.conversation_id')=?
+      AND NOT coalesce(json_extract(value_json,'$.retired'),0) ORDER BY id LIMIT 1`).get(conversation_id)
+    return row?{id:row.id,revision:row.revision,value:JSON.parse(row.value_json)}:undefined
+  }
   chatForSession(session_id){
     if(typeof session_id!=='string'||!session_id.trim())return undefined
-    const normal=this._bindings().find(row=>row.value.session_id===session_id&&!row.value.retired)?.value.conversation_id
+    const normal=this.store.db.prepare(`SELECT json_extract(value_json,'$.conversation_id') AS conversation_id FROM documents
+      WHERE type='conversation_binding' AND json_extract(value_json,'$.platform')='qq' AND json_extract(value_json,'$.session_id')=?
+      AND NOT coalesce(json_extract(value_json,'$.retired'),0) ORDER BY id LIMIT 1`).get(session_id)?.conversation_id
     if(normal)return normal
-    return this.store.db.prepare("SELECT json_extract(target_json,'$.conversation_id') AS conversation_id FROM actions WHERE kind='qq.session' AND status IN ('queued','running') AND json_extract(target_json,'$.session_id')=?").get(session_id)?.conversation_id
+    return this.store.db.prepare("SELECT json_extract(target_json,'$.conversation_id') AS conversation_id FROM actions WHERE platform='qq' AND kind='qq.session' AND status IN ('queued','running') AND json_extract(target_json,'$.session_id')=? LIMIT 1").get(session_id)?.conversation_id
   }
   async ensureSession(conversation_id){
     chatOf(conversation_id)
@@ -468,7 +485,7 @@ export class NativeQQ {
     this.ready_sessions.add(value.session_id);return value
   }
   async _restoreTurn(session_id){
-    const row=rowOf(this.store.db.prepare(SELECT+" WHERE kind='qq.turn' AND status='running' AND json_extract(target_json,'$.session_id')=? ORDER BY created_at DESC,rowid DESC LIMIT 1").get(session_id))
+    const row=rowOf(this.store.db.prepare(SELECT+" WHERE platform='qq' AND kind='qq.turn' AND status='running' AND json_extract(target_json,'$.session_id')=? ORDER BY created_at DESC,rowid DESC LIMIT 1").get(session_id))
     if(!row)return
     const status=await this.sessions.status?.({session_id})
     if(status?.busy===true){const actor=row.metadata.actor??{},evidence=actor.evidence_id?this.memory.memory._rawEvidence(actor.evidence_id):null,inbound=actor.inbound_id?this._job(actor.inbound_id):null,valid=row.metadata.source_consumed===true&&(evidence?.platform==='qq'&&evidence.conversation_id===row.target.conversation_id&&evidence.actor_uid===actor.actor_uid||inbound?.kind==='qq.inbound'&&inbound.target.session_id===session_id&&inbound.metadata.actor_uid===actor.actor_uid)
@@ -523,7 +540,7 @@ export class NativeQQ {
   _rateInbound(conversation_id){
     const limit=this.settings().qq?.conversation?.rate_limit_per_minute??30
     if(limit===0)return true
-    const used=this.store.db.prepare("SELECT COUNT(*) n FROM journal_events WHERE source_type='native_qq' AND conversation_id=? AND source_at>? AND json_extract(metadata_json,'$.event_name')='qq.inbound_admitted'").get(conversation_id,this._now()-60000).n
+    const used=this.store.db.prepare("SELECT COUNT(*) n FROM journal_events INDEXED BY idx_journal_context_time WHERE platform='qq' AND source_type='native_qq' AND conversation_id=? AND source_at>? AND json_extract(metadata_json,'$.event_name')='qq.inbound_admitted'").get(conversation_id,this._now()-60000).n
     return used<limit
   }
   _isMutualFarewell(conversation_id,session_id,cue,source_at){
@@ -671,7 +688,7 @@ export class NativeQQ {
     const pendingTopic=frame.message_type==='private'&&frame.message_id!==undefined&&list.length&&list.every(segment=>segment.type==='text')
       ?this._pendingTopicContext(binding,{actor_uid,source_at,text:parsed.text}):''
     const publicationHint=publication?'【本轮主人指令】按当前原话在指定平台办理。用 companion_action 的 '+publication.kind+'，明确发表用 mode=go。只按该动作回执说明是否送达。\n':''
-    const mentionContext=mentioned?'【QQ 已核验的艾特】当前发言者正在艾特你（大肥鱼）。@'+this.self_uid+' 是腾讯推送里的机器人标识。若原文同时显示你的 QQ 昵称，它和这个标识指同一个账号。回复当前发言者，并区分别人的名字与本次艾特。\n':''
+    const mentionContext=mentioned?'【QQ 已核验的艾特】当前发言者正在艾特你（助手）。@'+this.self_uid+' 是腾讯推送里的机器人标识。若原文同时显示你的 QQ 昵称，它和这个标识指同一个账号。回复当前发言者，并区分别人的名字与本次艾特。\n':''
     const body=publicationHint+(frame.message_type==='group'&&!is_admin&&access.restricted_member_prefix!==false?RESTRICTED_PREFIX:'')+mentionContext+this.participation.hint(participation)+(history_since?'':this.relationshipPrefix(actor_uid))+quoteContext+forwardContext+pendingTopic+stanceContext+wrapUserMessage(redactText(expanded),actor_uid,nickname)
     const added=this.store.transaction(()=>{
       this._assertModuleEnabled()
@@ -717,7 +734,7 @@ export class NativeQQ {
   }
   deferredInboundSource(session_id,{agent}={}){
     const source=this.workflowSource(session_id,{agent})
-    if(source?.records.length!==1||!this.channel_workflow?.originReminderSource)return null
+    if(source?.records.length!==1||!this.channel_workflow?.originReminderSource&&!this.channel_workflow?.originToolSource)return null
     const [row]=source.records
     const exact={inbound_id:row.id,request_digest:row.request_digest,session_id,conversation_id:source.conversation_id,
       actor_uid:source.actor_uid,evidence_id:row.source_evidence_id,account_uid:source.account_uid,provider:source.provider,
@@ -736,7 +753,7 @@ export class NativeQQ {
       row.metadata.workflow_account?.provider!==provider)return null
     const evidence=this.memory.memory._rawEvidence(evidence_id)
     const origin=workflowInboundEvent(row,{sessionId:session_id,accountId:account_uid,evidence})
-    return origin&&evidence.source?.pipeline==='trusted-human-inbound'?row:null
+    return origin?.addressed_to_self===true&&evidence.source?.pipeline==='trusted-human-inbound'?row:null
   }
 
   _deferredInboundTurn({session_id,conversation_id,turn_id,inbound_id,actor_uid,evidence_id}){
@@ -754,11 +771,14 @@ export class NativeQQ {
       UNION ALL SELECT 1 FROM actions WHERE json_extract(metadata_json,'$.prepared_in.round_id')=? LIMIT 1`).get(evidence_id,turn_id,inbound_id,turn_id)
   }
 
-  _deferredReminderSource(handoff_id){
+  _deferredHandoff(handoff_id){
     if(typeof handoff_id!=='string'||!originReminderId.test(handoff_id))return null
     try{
-      const source=this._workflowCall('originReminderSource',handoff_id)
-      return isPlainObject(source)&&deferredSourceFields.every(key=>typeof source[key]==='string'&&source[key])?source:null
+      const reminder=this._workflowCall('originReminderSource',handoff_id)
+      const tool=this._workflowCall('originToolSource',handoff_id)
+      if(reminder!=null&&tool!=null)return null
+      if(reminder!=null)return isDeferredSource(reminder)?{source:reminder,dispatch_ready:true}:null
+      return isPlainObject(tool)&&isDeferredSource(tool.source)&&typeof tool.dispatch_ready==='boolean'?tool:null
     }catch{return null}
   }
 
@@ -790,7 +810,7 @@ export class NativeQQ {
 
   requeueDeferredInbound(input){
     if(!isPlainObject(input)||Object.keys(input).some(key=>key!=='handoff_id'&&!deferredSourceFields.includes(key)))return 'blocked'
-    const {handoff_id}=input,source=this._deferredReminderSource(handoff_id)
+    const {handoff_id}=input,source=this._deferredHandoff(handoff_id)?.source
     if(!source||deferredSourceFields.some(key=>source[key]!==input[key]))return 'blocked'
     return this.store.transaction(()=>{
       const row=this._deferredInbound(source),turn=this._deferredInboundTurn(source)
@@ -812,9 +832,12 @@ export class NativeQQ {
   }
 
   _deferredDispatchAccess(row){
-    const source=this._deferredReminderSource(row.metadata.origin_reminder_receipt)
+    const handoff=this._deferredHandoff(row.metadata.origin_reminder_receipt),source=handoff?.source
     if(!source||row.metadata.assigned_turn!==null||!this._deferredInbound(source,row)||this._deferredInboundHasWrite(source))return 'blocked'
-    return this._deferredInboundAccess(source)
+    const access=this._deferredInboundAccess(source)
+    // The original inbox may already be queued when a different database has
+    // not yet recorded the completed tool handoff. Keep it queued after restart.
+    return access==='ready'&&!handoff.dispatch_ready?'waiting':access
   }
 
   _turnWorkflowDeferred(source){
@@ -832,7 +855,8 @@ export class NativeQQ {
     const binding=this._binding(conversation_id);if(!binding)return
     const active=this.turns.get(binding.value.session_id),busy=active?.running||(await this.sessions.status?.({session_id:binding.value.session_id}))?.busy===true
     if(!this.moduleEnabled())return
-    const job=rowOf(this.store.db.prepare(SELECT+" WHERE kind='qq.inbound' AND status='queued' AND json_extract(target_json,'$.conversation_id')=? ORDER BY created_at,rowid LIMIT 1").get(conversation_id))
+    // flush checks every active conversation. Use the (platform,status) index before reading JSON.
+    const job=rowOf(this.store.db.prepare(SELECT+" WHERE platform='qq' AND kind='qq.inbound' AND status='queued' AND json_extract(target_json,'$.conversation_id')=? ORDER BY created_at,rowid LIMIT 1").get(conversation_id))
     if(job?.metadata.rhythm_wait&&job.not_before>this._now()){
       this._scheduleInboundWait(conversation_id,job.not_before)
       return {queued:true}
@@ -840,8 +864,25 @@ export class NativeQQ {
     this._clearInboundWait(conversation_id)
     if(!job)return
     const settings=this.settings().qq?.conversation??{},handoff=job.metadata.origin_reminder_receipt
-    const steer=!handoff&&busy&&settings.new_message_policy==='steer'&&job.metadata.plain&&job.metadata.is_admin&&typeof this.sessions.steer==='function'
+    // Once the sender is frozen, a steer would add an unbound message to
+    // the SDK transcript and invalidate workflowSource for both messages.
+    const separateTurn=job.metadata.workflow_account||active?.running&&(active.frozen||active.workflow_required||active.autonomous)
+    const steer=!handoff&&!separateTurn&&busy&&settings.new_message_policy==='steer'&&job.metadata.plain&&job.metadata.is_admin&&typeof this.sessions.steer==='function'
     if(busy&&!steer)return {queued:true}
+    if(!handoff&&job.metadata.workflow_account){
+      const sid=binding.value.session_id
+      if(job.target.session_id!==sid||!this._workflowAccountMatches(job.metadata.workflow_account))return {queued:true}
+      // A queued follow-up may outlive its worker. Only resume the original
+      // binding, and keep it queued if the host has not restored it yet.
+      if(typeof this.sessions.get==='function'&&!this.sessions.get(sid)){
+        const resumed=await this.sessions.resume({...binding.value,agent_preset_id:settings.agent_preset_id??''})
+        if(resumed?.session_id!==sid||!this.sessions.get(sid))return {queued:true}
+        this.ready_sessions.add(sid)
+        if((await this.sessions.status?.({session_id:sid}))?.busy||this.turns.get(sid)?.running||
+          this._binding(conversation_id)?.value.session_id!==sid||!this.moduleEnabled()||
+          !this._workflowAccountMatches(job.metadata.workflow_account))return {queued:true}
+      }
+    }
     if(handoff){
       const access=this._deferredDispatchAccess(job)
       if(access==='waiting')return {queued:true}
@@ -870,12 +911,15 @@ export class NativeQQ {
     const ownerContext=this._admin(job.metadata.actor_uid)?'【QQ 主人身份】欧鲸鲸已核验当前发言者是你的主人。按这个会话的权限处理指令。\n':''
     const resumed=handoff?{request_id:'qq-origin-resume:'+handoff,require_idle:true,before_submit:()=>{
       const current=this._job(job.id)
-      if(current?.status!=='submitted'||this._deferredDispatchAccess(current)!=='ready')throw deferredDispatchError()
+      if(current?.status!=='submitted')throw deferredDispatchError()
+      const access=this._deferredDispatchAccess(current)
+      if(access==='waiting')throw deferredDispatchWaiting()
+      if(access!=='ready')throw deferredDispatchError()
     }}:{}
     try{await (steer?this.sessions.steer:this.sessions.prompt).call(this.sessions,{session_id:binding.value.session_id,content:[{type:'text',text:ownerContext+job.body}],source,...resumed});return {submitted:true,inbound_id:job.id}}
     catch(error){
-      if(handoff&&['platform_window_busy','qq_deferred_inactive'].includes(error.code)){
-        const status=error.code==='platform_window_busy'?'queued':'blocked'
+      if(handoff&&['platform_window_busy','qq_deferred_waiting','qq_deferred_inactive'].includes(error.code)){
+        const status=error.code==='qq_deferred_inactive'?'blocked':'queued'
         if(this._job(job.id)?.status==='submitted')this._updateJob(job.id,status,{last_error:error.message})
         return {submitted:false,status}
       }
@@ -1141,7 +1185,14 @@ export class NativeQQ {
       const activityRequired=this._workflowActivityRequired(session_id,state)
       const workflowRequired=activityRequired||this._workflowTurnRequired(session_id)
       if(workflowRequired&&(!state.running||String(event.data?.turn)!==state.turn_id))return
-      const message=event.data?.message??{},raw=redactText(textOf(message.content)),text=qqModelReply(raw),has_tools=Array.isArray(message.content)&&message.content.some(block=>['tool-call','question','approval-request'].includes(block.type))
+      const message=event.data?.message??{},raw=redactText(textOf(message.content)),visible=qqModelReply(raw)
+      // Tool-call text can arrive before the SDK guard runs. It is not a
+      // progress message for the chat, even with interim replies enabled.
+      const sending=Array.isArray(message.content)&&message.content.some(block=>block.type==='tool-call'&&
+        (block.name==='companion_action'||block.name?.startsWith('qq_send_')))
+      const withheld=sending||state.reply_tool_attempted&&qqDeliveryReport(visible)
+      const text=withheld||this._drawingTextPrivate(conversation_id,session_id,visible)?'':visible
+      const has_tools=Array.isArray(message.content)&&message.content.some(block=>['tool-call','question','approval-request'].includes(block.type))
       const workflowCandidate=workflowRequired?{workflow_candidate:text&&!has_tools?{turn_id:state.turn_id,digest:hash(text)}:null}:{}
       if(!text||text==='[[COMPANION_SKIP]]'){state.candidate=text;this._updateJob(state.id,'running',{final_candidate:text,...workflowCandidate,...(!text&&raw.trim()?{internal_text_withheld:true}:{})},text);return}
       if(!activityRequired&&state.candidate&&this.settings().qq?.conversation?.interim_messages===true)await this._sendInterim(conversation_id,session_id,state,state.candidate,state.candidate_key)
@@ -1153,7 +1204,13 @@ export class NativeQQ {
     clearTimeout(state.timer);this.timers.delete(state.timer)
     const outcome=event.data?.reason?.kind??'unknown',record=this._job(state.id),deferred=record.metadata.deferred===true,failed=outcome==='error',canSend=state.frozen||state.autonomous
     const proposed=state.candidate||record.body
-    let candidate=qqModelReply(proposed),delivery=[]
+    let candidate=this._drawingTextPrivate(conversation_id,session_id,proposed)?'':qqModelReply(proposed),delivery=[]
+    const replies=this._turnToolReplies(state,session_id,conversation_id)
+    // A tool reply has its own immutable outbox entry. Never treat a later
+    // model summary as a second reply, even if the first receipt is uncertain.
+    const textSubmitted=replies.some(action=>action.target.segments.some(part=>part.type==='text'&&part.text?.trim()))
+    const useToolDelivery=textSubmitted||replies.length>0&&(!candidate||candidate==='[[COMPANION_SKIP]]'||qqDeliveryReport(candidate))
+    if(useToolDelivery||state.reply_tool_attempted&&qqDeliveryReport(candidate))candidate=''
     const internal_text_withheld=record.metadata.internal_text_withheld===true||!!proposed.trim()&&!candidate
     const activityRequired=this._workflowActivityRequired(session_id,state),workflowRequired=activityRequired||this._workflowTurnRequired(session_id)
     const workflowSource=activityRequired?this._workflowActivitySource(session_id,conversation_id,state):workflowRequired?this.workflowSource(session_id):null
@@ -1163,7 +1220,7 @@ export class NativeQQ {
     if(workflowDeferred)candidate=''
     if(candidate&&canSend&&!failed)candidate=this._verifiedSelfActionText(session_id,candidate)
     if(workflowSource&&!activityRequired&&!workflowDeferred&&outcome==='completed')try{
-      this._workflowCall('decide',{source:workflowSource,kind:candidate&&candidate!=='[[COMPANION_SKIP]]'?'reply':'silence',outcome})
+      this._workflowCall('decide',{source:workflowSource,kind:useToolDelivery||candidate&&candidate!=='[[COMPANION_SKIP]]'?'reply':'silence',outcome})
     }catch{candidate='';this._log('QQ渠道工作流未确认本轮决定，未发送工作流回复')}
     state.running=false
     // A transport receipt confirms only this message. It cannot turn an SDK
@@ -1172,18 +1229,36 @@ export class NativeQQ {
     if(failed&&!workflowRequired)candidate=moneyBlocked&&canSend?moneyNotice:this.settings().qq?.conversation?.send_error_notice!==false&&canSend?'运行出错，本次任务未确认完成。':''
     const proactive_contact=state.autonomous&&!!this._proactiveContactSession(session_id)
     if(failed&&(proactive_contact||this._job(state.inbound_id)?.metadata.participation?.reason==='interest_candidate'))candidate=''
-    const response_kind=moneyBlocked?(candidate?'budget_notice':'none'):failed?(candidate?'error_notice':'none'):(candidate&&candidate!=='[[COMPANION_SKIP]]'?'answer':'none')
+    if(useToolDelivery){candidate='';delivery={actions:replies}}
+    const response_kind=useToolDelivery?'answer':moneyBlocked?(candidate?'budget_notice':'none'):failed?(candidate?'error_notice':'none'):(candidate&&candidate!=='[[COMPANION_SKIP]]'?'answer':'none')
     const split_final_reply=outcome==='completed'&&response_kind==='answer'&&state.frozen&&!state.autonomous&&!deferred&&this.settings().qq?.conversation?.split_final_reply===true
     if(candidate&&candidate!=='[[COMPANION_SKIP]]'&&canSend)try{delivery=await this.sendText({conversation_id,text:this.fitReplyText(deferred&&!activityRequired?'（超时补发）\n'+candidate:candidate),origin:proactive_contact?'proactive':'reply',session_id,idempotency_key:session_id+':'+state.turn_id+':final',source_evidence_id:state.actor.evidence_id||undefined},{split_final_reply,workflow_source:workflowSource,workflow_category:'final'})}
     catch(error){if(error.code==='qq_workflow_blocked')delivery={status:'blocked',actions:[]};else this._log(failed?'QQ错误通知未确认送达，原任务仍为执行失败':'QQ回复未确认送达，保留本轮状态')}
     const action_ids=Array.isArray(delivery.actions)?delivery.actions.map(action=>action.id):delivery.action?[delivery.action.id]:[]
-    const delivered=candidate==='[[COMPANION_SKIP]]'||delivery.status==='blocked'&&!action_ids.length?'skipped':delivery.complete!==false&&action_ids.length&&action_ids.every(id=>this.outbox.get(id)?.status==='confirmed')?'delivered':candidate?'unknown':'skipped',model_status=moneyBlocked?'budget_limited':failed?'failed':outcome==='completed'?'completed':'unknown',diagnostic=failed?{model_error:modelErrorMetadata(event.data?.reason)}:{}
+    const delivered=candidate==='[[COMPANION_SKIP]]'||delivery.status==='blocked'&&!action_ids.length?'skipped':delivery.complete!==false&&action_ids.length&&action_ids.every(id=>this.outbox.get(id)?.status==='confirmed')?'delivered':candidate||useToolDelivery?'unknown':'skipped',model_status=moneyBlocked?'budget_limited':failed?'failed':outcome==='completed'?'completed':'unknown',diagnostic=failed?{model_error:modelErrorMetadata(event.data?.reason)}:{}
     const short_reply_split=delivery.short_reply_split===true&&delivered==='delivered'
     this._updateJob(state.id,moneyBlocked?'blocked':failed?'failed':model_status==='completed'&&delivered!=='unknown'?'completed':'unknown',{model_outcome:outcome,model_status,response_kind,...(workflowDeferred?{workflow_deferred:true}:{}),...diagnostic,...(internal_text_withheld?{internal_text_withheld}:{}),final_candidate:response_kind==='answer'?candidate:'',delivery_status:delivered,delivery_action_ids:action_ids,...(short_reply_split?{short_reply_split}:{}),error_notice_action_ids:response_kind==='error_notice'?action_ids:[],interim_action_ids:state.interim_action_ids},candidate)
     for(const id of state.inbound_ids??(state.inbound_id?[state.inbound_id]:[])){const status=moneyBlocked?'blocked':failed?state.frozen?'failed':'unknown':state.frozen?model_status==='completed'?'completed':'unknown':'submitted';this._updateJob(id,status,{model_outcome:outcome,model_status,response_kind,...diagnostic,...(!state.frozen&&!failed?{assigned_turn:null}:{})})}
     for(const id of state.inbound_ids??[])this.participation.finish(id,delivered==='delivered'?'confirmed':delivered==='unknown'?'unknown':'cancelled')
     if(this.settings().qq?.conversation?.interim_recall!==false)for(const action_id of state.interim_action_ids)await this.recall({action_id,idempotency_key:'recall:'+action_id}).catch(()=>{})
     await this.sessions.flush?.({session_id});await this.drain(conversation_id)
+  }
+  noteReplyTool(session_id,conversation_id){
+    const state=this.turns.get(session_id)
+    if(state?.running&&state.frozen&&!state.autonomous&&this.chatForSession(session_id)===conversation_id)state.reply_tool_attempted=true
+  }
+  _turnToolReplies(state,session_id,conversation_id){
+    if(!state.frozen||state.autonomous)return []
+    // Only the social tool stamps prepared_in. The automatic final, split
+    // bubbles and temporary progress messages do not own a second delivery.
+    const rows=this.store.db.prepare("SELECT id FROM actions WHERE json_extract(metadata_json,'$.prepared_in.round_id') IS NOT NULL AND json_extract(metadata_json,'$.prepared_in.round_id')=? AND platform='qq' AND kind='qq.send' ORDER BY rowid").all(state.id)
+    return rows.map(row=>this.outbox.get(row.id)).filter(action=>{
+      const {target,metadata,status}=action
+      return metadata.prepared_in.task_id===state.id&&target.origin==='reply'&&target.session_id===session_id&&
+        target.conversation_id===conversation_id&&Array.isArray(target.segments)&&
+        (!target.channel_workflow||target.channel_workflow.turn_id===state.id)&&
+        ['confirmed','submitting','submitted','unknown','queued','leased'].includes(status)
+    })
   }
   _moneyNotice(conversation_id,session_id,turn_id){
     const denial=this.money?.denial(session_id);if(!denial||String(denial.turn)!==String(turn_id)||this._now()-denial.at>60000)return null
@@ -1200,6 +1275,7 @@ export class NativeQQ {
     text=qqModelReply(text)
     if(!text)return
     if(!state.frozen&&!state.autonomous)return
+    if(state.reply_tool_attempted||this._turnToolReplies(state,session_id,conversation_id).length)return
     if(state.autonomous&&(this._workflowActivityRequired(session_id,state)||this._proactiveContactSession(session_id)))return
     if(this._job(state.inbound_id)?.metadata.participation?.reason==='interest_candidate')return
     if(this._job(state.id).metadata.deferred)return
@@ -1209,6 +1285,12 @@ export class NativeQQ {
     for(const action of sent.actions??[]){if(!state.interim_action_ids.includes(action.id))state.interim_action_ids.push(action.id);if(action.status==='confirmed'&&this.settings().qq?.conversation?.interim_recall!==false){const timer=setTimeout(()=>{this.timers.delete(timer);void this.recall({action_id:action.id,idempotency_key:'recall:'+action.id}).catch(()=>{})},this.settings().qq?.conversation?.interim_recall_ms??90000);timer.unref?.();this.timers.add(timer)}}
   }
   async awaitDelivery(session_id,turn){const row=this._job('qq-turn:'+hash(session_id+'\0'+String(turn)));if(!row)return {status:'unknown',message_ids:[]};const failed=row.metadata.model_outcome==='error',notice=failed&&row.metadata.response_kind==='error_notice',actions=(row.metadata.delivery_action_ids??[]).map(id=>this.outbox.get(id)),confirmed=actions.filter(action=>action?.status==='confirmed').map(action=>action.receipt.server_id);return {status:failed?'failed':row.metadata.delivery_status??'pending',model_outcome:row.metadata.model_outcome??'unknown',response_kind:row.metadata.response_kind??'answer',message_ids:notice||failed?[]:confirmed,error_notice:{status:notice?row.metadata.delivery_status??'pending':'none',action_ids:notice?row.metadata.error_notice_action_ids??row.metadata.delivery_action_ids??[]:[],message_ids:notice?confirmed:[]}}}
+  _drawingTextPrivate(conversation_id,session_id,value,evidence_id){
+    if(!qqDrawingTextIsPrivate(this.settings().qq?.drawing,value))return false
+    const sourceId=evidence_id??this.turns.get(session_id)?.actor?.evidence_id
+    const source=sourceId?this.memory.memory._effectiveEvidence(sourceId):null
+    return source?.platform==='qq'&&source.conversation_id===conversation_id&&source.direction==='in'&&isQQDrawingRequest(source.text)
+  }
   _assetAllowed(asset_ref,conversation_id,{public_only=false}={}){
     const asset=this.store.db.prepare('SELECT id,kind,media_type,manifest_json FROM assets WHERE id=?').get(asset_ref)
     if(!asset)throw new Error('素材未登记')
@@ -1327,6 +1409,8 @@ export class NativeQQ {
   }
   async prepare(input,{approval='required',sharing_capability,workflow_source,workflow_category='media'}={}){
     fields(input,['conversation_id','segments','origin','session_id','idempotency_key','source_evidence_id'])
+    if(this._drawingTextPrivate(input.conversation_id,input.session_id,JSON.stringify(input.segments),input.source_evidence_id))
+      throw new Error('请把画风说明留在内部，使用 QQ 图片工具回图')
     const requestedOrigin=input.origin??'proactive';if(!['reply','proactive'].includes(requestedOrigin))throw new Error('QQ发送来源无效')
     const boundContact=this._proactiveContactSession(input.session_id),origin=boundContact?'proactive':requestedOrigin
     if(boundContact&&boundContact!==input.conversation_id)throw proactiveContactDenied('指定好友自主会话不能改发其他QQ会话')
@@ -1441,12 +1525,21 @@ export class NativeQQ {
   }
   async flush(){
     if(!this.moduleEnabled())return
+    // Bound the index lookup by status before checking the workflow exception.
     const actions=this.store.db.prepare(`SELECT id FROM actions WHERE platform='qq' AND kind IN ('qq.send','qq.profile','qq.recall','qq.mute','qq.unmute')
+      AND status IN ('queued','blocked')
       AND (status='queued' OR ?=1 AND kind='qq.send' AND status='blocked' AND json_extract(metadata_json,'$.workflow_channel_action')=1
         AND json_extract(metadata_json,'$.workflow_pending')='queued')
       ORDER BY created_at,rowid LIMIT 1000`).all(Number(this.outbox.workflowApprovalsAvailable()))
     for(const action of actions){try{await this.dispatch(action.id)}catch(error){this._log(error.message)}}
-    for(const binding of this._bindings().filter(row=>!row.value.retired&&this._currentChat(row.value.conversation_id)))await this.drain(binding.value.conversation_id)
+    // An idle binding needs no SDK session lookup. drain rechecks the queue
+    // and the live binding before taking ownership of a message.
+    const pending=new Set(this.store.db.prepare(`SELECT json_extract(target_json,'$.conversation_id') AS conversation_id
+      FROM actions WHERE platform='qq' AND status='queued' AND kind='qq.inbound'`).all().map(row=>row.conversation_id))
+    if(!pending.size)return
+    for(const {value} of this._bindings()){
+      if(!value.retired&&pending.has(value.conversation_id)&&this._currentChat(value.conversation_id))await this.drain(value.conversation_id)
+    }
   }
   async recall({action_id,idempotency_key}){
     if(this.provider()==='official')throw new Error('官方QQ机器人未开放撤回操作')

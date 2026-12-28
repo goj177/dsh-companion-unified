@@ -85,7 +85,7 @@ const activity = object({
   enabled: boolean, time_zone: string(80), holidays: array(date, 1000),
   budget: object({ daily_wake_limit: integer(), daily_token_limit: integer(), reserve_tokens: integer(), human_reserve_tokens: integer(),
     max_task_tokens: integer(), max_steps: integer(1, 100), urgent_human_allowed: boolean, money_budget_enabled:boolean, daily_cost_limit_fen:integer(0,100000000), money_request_timeout_ms:integer(1000,3600000) }),
-  batching: object({ batch_ms: integer(), human_batch_ms: integer(), max_batch: integer(1, 1000), max_concurrent: integer(1, 100), max_per_platform: integer(1, 100),
+  batching: object({ batch_ms: integer(), human_batch_ms: integer(), max_batch: integer(1, 1000), max_concurrent: integer(1, 100), max_per_platform: integer(1, 100), max_publications_per_platform: integer(1, 100),
     lease_ms: integer(1), task_timeout_ms: integer(1), min_valley_remaining_ms: integer() }),
   idle: object({ enabled: boolean, min_idle_ms: integer(), explore_every_ms: integer(1), chat_every_ms: integer(1),
     explore_platforms: array(platform, 6), qq_targets: array(choice('owner','group','contact'), 3) }),
@@ -133,6 +133,8 @@ const hormoneState=object({version:choice(1),updated_at:timestamp,day:date,last_
 const qqSettings = object({
   // Accept retired settings from existing stores and backups.
   expression: object({ persona_source: choice('qq','tieba') }),
+  drawing: object({ enabled:boolean, default_style:string(120,{nonempty:true}), private_style_terms:array(string(80,{nonempty:true}),16) },
+    ['enabled','default_style','private_style_terms']),
   transport: object({ provider: choice('onebot','official'), mode: choice('forward','reverse'), url: string(4096), host: string(512), port: integer(0, 65535), credential_ref: identifier, napcat_login_url: string(2048),
     connect_timeout_ms: integer(), reconnect_max_attempts: integer() }),
   official: object({ app_id: string(24,{nonempty:true}), credential_ref: identifier, owner_uid: uid }, ['app_id','credential_ref']),
@@ -159,6 +161,7 @@ const qqSettings = object({
 
 const tiebaSettings = object({
   bars: array(string(160), 1000), keywords: array(string(240), 1000),
+  avatar_campaign_thread_id: nullable(uid),
   proactive_post_bars: array(string(160,{nonempty:true}), 1000),
   reply_each_read_bars: array(string(160,{nonempty:true}), 1000),
   blacklist_mode: choice('off','confirm','auto'),
@@ -166,6 +169,7 @@ const tiebaSettings = object({
   ignored_reply_bars: array(string(160,{nonempty:true}), 1000),
   friendly_reply_uids: array(uid, 1000),
   priority_reply_threads: array(uid, 1000),
+  chapter_publication_limits: array(string(60,{pattern:/^[1-9]\d{0,29}[ \t]+(?:0|[1-9]\d{0,2})$/}),100),
   reply_tone_overrides: array(object({ actor_uid: uid, until: timestamp, instruction: string(300, {nonempty:true}), priority: boolean }, ['actor_uid','until','instruction']), 1000),
   // Accept this retired field from existing profiles and backups. It has no runtime consumer.
   reply_once: array(object({ actor_uid: uid, thread_id: uid, since: timestamp, prefix: string(120,{nonempty:true}), instruction: string(300,{nonempty:true}) }, ['actor_uid','thread_id','since','prefix','instruction']), 1000),
@@ -179,7 +183,7 @@ const tiebaSettings = object({
   limits: object({ read_per_round: integer(), reply_per_round: integer(), reply_per_day: integer(), sub_reply_per_round: integer(),
     sub_reply_per_day: integer(), new_thread_per_day: integer(), image_per_day: integer(), reply_gap_ms: integer() }),
   requests: object({ gap_ms: integer(), breaker_ms: integer(), dedupe_days: integer() }),
-  learning: object({ persona_evolution_enabled: boolean, hot_only: boolean, bar_style_enabled: boolean, excluded_bars:array(string(160,{nonempty:true}),1000) }),
+  learning: object({ persona_evolution_enabled: boolean, hot_only: boolean, bar_style_enabled: boolean, corpus_bars:array(string(80,{nonempty:true}),16), excluded_bars:array(string(160,{nonempty:true}),1000) }),
   diary: object({ enabled: boolean, private_enabled: boolean }),
   expression: object({ tone_gate_enabled: boolean, mention_name: string(240), mention_uid: string(240), mention_every_reply: boolean }),
 })
@@ -412,7 +416,7 @@ export function validateDocument(input) {
   if (input.type === 'platform_settings') {
     const other = ['qq','tieba','bilibili'].filter(name => name !== value.platform)
     if (other.some(name => Object.hasOwn(value, name))) throw new Error('平台文档只能包含对应provider子契约')
-    if(['tieba','bilibili'].includes(value.platform)){const limits=value[value.platform]?.limits??{};for(const key of ['read_per_round','reply_per_round','sub_reply_per_round'])if(limits[key]!==undefined&&(limits[key]<(key==='read_per_round'?1:0)||limits[key]>30))throw new Error('每轮数量须在允许范围内：浏览1至30，评论0至30')}
+    if(['tieba','bilibili'].includes(value.platform)){const limits=value[value.platform]?.limits??{};for(const key of ['read_per_round','reply_per_round','sub_reply_per_round'])if(limits[key]!==undefined&&(limits[key]<(key==='read_per_round'?1:0)||limits[key]>(value.platform==='tieba'&&key!=='read_per_round'?100:30)))throw new Error('每轮浏览为1至30，贴吧评论为0至100，B站评论为0至30')}
   }
   if(input.type==='persona_reference'){
     if(value.segments.some(part=>part.type==='text'?!Object.hasOwn(part,'text'):Object.hasOwn(part,'text')))throw new Error('例句文字与当前姓名占位必须明确分开')

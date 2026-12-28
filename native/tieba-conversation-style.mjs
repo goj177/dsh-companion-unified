@@ -28,12 +28,12 @@ export function sevenWordUsage(value){
 // remain ordinary discussion; the model must still judge the current sentence.
 export function directPersonalInsult(value){
  if(typeof value!=='string')return false
- const body=maskSpeechText(value).text.normalize('NFKC').replace(/^\s*回复\s+[^:：\n]{1,80}[:：]\s*/u,'').slice(0,4000),word='(?:傻[逼比卵屌]|煞笔|蠢货|蠢鱼|傻鱼|脑残|智障|狗东西|\\bsb\\b)'
+ const body=maskSpeechText(value).text.normalize('NFKC').replace(/^\s*回复\s+[^:：\n]{1,80}[:：]\s*/u,'').slice(0,4000),word='(?:傻[逼比卵屌]|煞笔|蠢货|脑残|智障|狗东西|\\bsb\\b)'
  if(!new RegExp(word,'iu').test(body))return false
  const own=/我.{0,8}骂你|老子.{0,8}骂你/u.test(body)
  if(!own&&/(?:有人|别人|楼主|他说|她说|他骂|她骂|骂你|说你)/u.test(body))return false
  if(new RegExp('(?:他|她|楼主|作品|模型|游戏|角色|deepseek|chatgpt).{0,6}'+word,'iu').test(body))return false
- if(new RegExp('(?:你|您|大肥鱼|欧鲸鲸|这条鱼).{0,6}'+word,'iu').test(body))return true
+ if(new RegExp('(?:你|您|助手|欧鲸鲸).{0,6}'+word,'iu').test(body))return true
  return body.replace(new RegExp(word,'giu'),'').replace(/[你您这条个真是就死滚啊呀吧了\s\p{P}]/gu,'').length===0
 }
 function recipient(store,row,now){

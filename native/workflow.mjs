@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { NativeWorkflowStore, NATIVE_WORKFLOW_WAKE_TOOL_ROUTE as wakeToolRoute, NATIVE_WORKFLOW_ORIGIN_REMINDER_ROUTE as originReminderRoute, NATIVE_WORKFLOW_ORIGIN_TOOL_ROUTE as originToolRoute, isWorkflowManualOwnerSource } from './workflow-store.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { NativeWorkflowStore, NATIVE_WORKFLOW_WAKE_TOOL_ROUTE as wakeToolRoute, NATIVE_WORKFLOW_ORIGIN_REMINDER_ROUTE as originReminderRoute, NATIVE_WORKFLOW_ORIGIN_TOOL_ROUTE as originToolRoute, isWorkflowManualOwnerSource, workflowEventId } from './workflow-store.mjs'
 import { NativeWorkflowMcp, validateWorkflowText } from './workflow-mcp.mjs'
-import { validateWorkflowToolSpec, validateWorkflowToolInput, workflowCatalogModules, workflowToolSpecDigest } from './workflow-tool-spec.mjs'
+import { validateWorkflowToolSpec, validateWorkflowToolInput, validateWorkflowToolCallerInput, workflowCatalogModules, workflowToolSpecDigest, workflowToolAccessLabels } from './workflow-tool-spec.mjs'
 import { WORKFLOW_SOURCE, WORKFLOW_WAKE, isWorkflowContextSnapshot, workflowWakeDelivery } from './workflow-host.mjs'
 import { workflowLocalEvent } from './workflow-events.mjs'
 import { isOriginReminderSessionId } from './workflow-controls.mjs'
@@ -18,12 +19,13 @@ const taskLifetime = 60 * 60 * 1000
 const wakeReceiptBackoff = [0, 50, 150, 300, 600, 900]
 const originReminderLifetime = 24 * 60 * 60 * 1000
 const originReminderGrace = 60 * 60 * 1000
+const commitmentReminderRoute = 'commitment_reminder'
 const artifactCommands = {approve:'允许启用工具', deny:'拒绝启用工具', revoke:'停用工具'}
-const operations = ['status','decide','build','invoke',...Object.keys(artifactCommands),'cancel','wake','cancel_wake','check_wake','read_wake']
+const operations = ['status','decide','build','invoke','read_result',...Object.keys(artifactCommands),'cancel','wake','cancel_wake','check_wake','read_wake']
 const platformUid = value => typeof value==='string' && /^[1-9]\d{0,99}$/u.test(value)
 const argsFor = {
   status:[], decide:['decision','reason'], build:['before','after','tool_spec','input','catalog_module','reason'], invoke:['artifact_id'],
-  approve:['artifact_id'], deny:['artifact_id'], revoke:['artifact_id'], cancel:['event_id'], wake:['event_id','revision','due_at','reason','snapshot_id'],
+  approve:['artifact_id'], deny:['artifact_id'], revoke:['artifact_id'], read_result:['artifact_id'], cancel:['event_id'], wake:['event_id','revision','due_at','reason','snapshot_id'],
   cancel_wake:['event_id','revision'], check_wake:[], read_wake:[],
 }
 const statuses = {
@@ -69,8 +71,9 @@ export class NativeWorkflow {
   #closed = false
   #turns = new Map()
   #invocations = new Map()
-  constructor({file, now=Date.now, options, host, assets, holder, enabled, idle, ownerIdle=idle, schedule, readWake, resumeOrigin, originSession, originReminderSelection, originToolAuthority, mcp, activeOwner=()=>true, warn=()=>{}}) {
-    Object.assign(this, {file, now, options, host, assets, holder, enabled, idle, ownerIdle, schedule, readWake, resumeOrigin, originSession, originReminderSelection, originToolAuthority, activeOwner, warn})
+  #commitmentReminderCursor = 0
+  constructor({file, now=Date.now, options, host, assets, holder, enabled, idle, ownerIdle=idle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, mcp, activeOwner=()=>true, autoEnableOffline=()=>false, warn=()=>{}}) {
+    Object.assign(this, {file, now, options, host, assets, holder, enabled, idle, ownerIdle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, activeOwner, autoEnableOffline, warn})
     this.mcp = mcp ?? new NativeWorkflowMcp({artifactDirectory:join(dirname(file),'workflow-artifacts'),
       ...Object.fromEntries(['docker','image','socket'].filter(key=>options[key]!==undefined).map(key=>[key,options[key]]))})
   }
@@ -163,7 +166,7 @@ export class NativeWorkflow {
     if (internal && (owner || internal.kind==='mixed')) throw new Error('当前唤醒上下文混入了其他消息')
     if (internal?.kind==='wake') {
       const source=this.state.getEvent(this.state.getWake(internal.id)?.event_id??'')
-      if(source?.envelope.route===originReminderRoute){
+      if([originReminderRoute,commitmentReminderRoute].includes(source?.envelope.route)){
         if(args.operation!=='check_wake')throw new Error('此私有提醒只核验原任务的恢复状态')
         return this.#checkWake(internal,sessionId)
       }
@@ -197,13 +200,22 @@ export class NativeWorkflow {
     }
     if (!owner?.actor_entity_id || owner.session_id!==sessionId) throw new Error('任务管理仅限欧鲸鲸工作区内的当前本机主人')
     const scope = owner.actor_entity_id
-    if (args.operation==='status') return {enabled:true, compare_authorized:this.options.allowCompare===true,
+    if(args.operation==='read_result'){
+      const id=string(args.artifact_id,'工具编号')
+      const saved=this.state.latestToolResult(id,{owner_scope:scope})
+      if(!saved)throw new Error('这个工具没有给主人保存过结果')
+      const asset=this.assets.read(saved)
+      if(asset.media_type!=='application/json')throw new Error('私有工具结果格式无效')
+      return {result_asset_id:saved,output:JSON.parse(Buffer.from(asset.bytes).toString('utf8')),untrusted_source:true}
+    }
+    if (args.operation==='status') return {enabled:true, compare_authorized:this.options.allowCompare===true,offline_tools_authorized:this.autoEnableOffline()===true,
       artifacts:this.state.listArtifacts({owner_scope:scope,session_id:sessionId,limit:20})
         .map(({id,event_id,status,body})=>{
           const event=this.state.getEvent(event_id)
           const current=['pending','approved'].includes(status)&&event?.envelope.route===originToolRoute&&!this.#isCurrent(event)?'stale':status
           return {id,event_id,status:current,
             ...(body.contract_digest?{tool_name:body.tool,description:body.description,fixtures:body.fixtures}:{}),
+            ...(body.access?{requested_permissions:workflowToolAccessLabels(body.access)}:{}),
             ...(current==='pending'&&body.verified===true?{approve:`${artifactCommands.approve} ${id}`,deny:`${artifactCommands.deny} ${id}`}:{})}
         })}
     if (Object.hasOwn(artifactCommands,args.operation)) {
@@ -222,6 +234,7 @@ export class NativeWorkflow {
     }
     if (args.operation==='cancel' || args.operation==='cancel_wake' || args.operation==='wake' && args.event_id) {
       const event=this.#owned(args.event_id,sessionId,scope), previous=this.state.getDecision(event.id)
+      if(event.envelope.route===commitmentReminderRoute)throw new Error('请在原约定中改期、取消或登记完成')
       if (args.operation==='cancel') {
         this.#assertOriginManageable(event,this.state.getWake(wakeId(event.id)))
         const {decision,previous:cancelledWake}=this.state.cancelEventWithWake({event_id:event.id,expected_revision:previous?.revision??0,
@@ -258,13 +271,14 @@ export class NativeWorkflow {
     let request,data,automaticApproval=false
     if (Object.hasOwn(args,'tool_spec') || Object.hasOwn(args,'input')) {
       if (Object.hasOwn(args,'before') || Object.hasOwn(args,'after')) throw new Error('新工具和帖文比较必须分别提交')
-      const spec=validateWorkflowToolSpec(args.tool_spec),input=validateWorkflowToolInput(spec,args.input)
+      const spec=validateWorkflowToolSpec(args.tool_spec),input=validateWorkflowToolCallerInput(spec,args.input)
       const contract_digest=workflowToolSpecDigest(spec)
       if (previous && previous.contract_digest!==contract_digest) throw new Error('原任务已有开发决定')
       const catalog_module=args.catalog_module??previous?.catalog_module??'general'
       if (previous && (previous.catalog_module??'general')!==catalog_module) throw new Error('原任务已有 MCP 归属模块')
       request={key:generatedToolKey,operation:spec.name,input:{spec,input}}
       data={tool:spec.name,contract_digest,catalog_module,reason}
+      automaticApproval=!spec.access&&this.autoEnableOffline()===true
     } else {
       if (args.before===args.after) throw new Error('请选择两份不同的已读帖文快照')
       if (args.catalog_module!==undefined && args.catalog_module!=='tieba') throw new Error('贴吧帖文比较须归入贴吧模块')
@@ -303,7 +317,8 @@ export class NativeWorkflow {
     assert_current()
     if(!this.#matchesOriginTarget(session_id,target.revision))throw new Error('私有审批会话已更改')
     const spec=validateWorkflowToolSpec(tool_spec),summary=string(reason,'开发缘由')
-    const payload=JSON.stringify({spec,summary})
+    const {access:_,...developmentContract}=spec
+    const payload=JSON.stringify({spec:developmentContract,summary})
     const privateRefs=[session_id,owner_scope,origin.envelope.account_uid,origin.envelope.original_task_id,scope.session_id,scope.turn_id]
     if(redactText(payload)!==payload||/(?:https?|file|wss?):\/\/|\/(?:Users|home|private|var)\/|(?:[0-9]{5,}|@[^\s"\\]{2,})/u.test(payload)||
       privateRefs.some(ref=>typeof ref==='string'&&ref.length>=5&&payload.includes(ref)))
@@ -311,7 +326,9 @@ export class NativeWorkflow {
     const {tool}=this.state.putOriginTool({origin,scope,original,owner_scope,session_id,target_revision:target.revision,expires_at:this.now()+taskLifetime,
       data:{tool:spec.name,contract_digest:workflowToolSpecDigest(spec),catalog_module:original.platform,reason:summary},
       request:{key:generatedToolKey,operation:spec.name,input:{spec}}})
-    return {event_id:origin.id,job_id:tool.id,status:tool.status,message:'原活动已登记开发，等待主人在本机私有会话决定。'}
+    const message=!spec.access&&this.autoEnableOffline()===true?'原任务已登记开发。离线工具验证通过后按主人的现有设置启用，再续接原任务。':
+      '原任务已登记开发，等待主人在本机私有会话决定。'
+    return {event_id:origin.id,job_id:tool.id,status:tool.status,message}
   }
 
   originToolStatus(origin){
@@ -350,6 +367,31 @@ export class NativeWorkflow {
     for (const [controller, invocationEventId] of this.#invocations) if (eventId===undefined || invocationEventId===eventId) controller.abort()
   }
 
+  async #toolInput(spec,input,{publicOrigin,assertCurrent,signal}){
+    const enriched=validateWorkflowToolCallerInput(spec,input)
+    for(const resource of spec.access?.reads??[]){
+      assertCurrent()
+      let text
+      if(resource.kind==='text_asset'){
+        const asset=this.assets.read(resource.id)
+        const visibility=asset.manifest?.visibility
+        if((visibility!=='public'&&(publicOrigin||visibility!=='owner'))||
+          !['source','file','attachment','report','knowledge','subtitle'].includes(asset.kind)||
+          !['text/plain','text/markdown','application/json','text/vtt','application/x-subrip'].includes(asset.media_type))
+          throw new Error('素材不是当前任务可读取的已登记文本')
+        text=Buffer.from(asset.bytes).toString('utf8')
+      }else{
+        if(!this.readPublicResource)throw new Error('公开视频读取入口不可用')
+        text=await this.readPublicResource({kind:resource.kind,id:resource.id,assertCurrent,signal})
+      }
+      assertCurrent()
+      if(typeof text!=='string'||!text.isWellFormed())throw new Error('获准来源没有返回可用文本')
+      const limit=spec.inputSchema.properties[resource.input_field].maxLength??4096
+      enriched[resource.input_field]=Array.from(text).slice(0,limit).join('')
+    }
+    return validateWorkflowToolInput(spec,enriched)
+  }
+
   async #invoke(args,event,continuation,originCall) {
     if(event.envelope.route===originToolRoute&&!originCall)throw new Error('请在已经恢复的原活动中调用这个工具')
     const scope = event.envelope.owner_scope, artifact = this.state.getArtifact(string(args.artifact_id,'工具编号'),{owner_scope:scope})
@@ -370,7 +412,9 @@ export class NativeWorkflow {
       const contract=workflowToolSpecDigest(spec)
       if (contract!==artifact.body.contract_digest || contract!==decision.data.contract_digest || artifact.body.tool!==spec.name)
         throw new Error('工具契约与已核验版本不一致')
-      parameters={spec,input:validateWorkflowToolInput(spec,originCall?args.input:job.input.input)}
+      if(!isDeepStrictEqual(spec.access??null,artifact.body.access??null))
+        throw new Error('获准的工具权限与已核验版本不一致')
+      parameters={spec,input:originCall?args.input:job.input.input}
     } else {
       parameters={before:this.#snapshot(decision.data.before,event.envelope),after:this.#snapshot(decision.data.after,event.envelope)}
     }
@@ -380,11 +424,23 @@ export class NativeWorkflow {
     originCall?.signal?.addEventListener('abort',abort,{once:true})
     this.#invocations.set(controller,event.id)
     try {
+      const assertCurrent=()=>{
+        controller.signal.throwIfAborted()
+        originCall?.assert_current()
+        if(!this.#isCurrent(event,decision.revision)||isClosed()||this.state.getArtifact(artifact.id,{owner_scope:scope})?.status!=='approved')
+          throw new Error('工具权限或任务在调用期间已失效')
+      }
+      if(generated)parameters.input=await this.#toolInput(parameters.spec,parameters.input,{publicOrigin:!!originCall,assertCurrent,signal:controller.signal})
+      assertCurrent()
       const value=await this.mcp.call({digest:artifact.body.digest,...parameters,signal:controller.signal})
-      originCall?.assert_current()
-      if (!this.#isCurrent(event,decision.revision) || isClosed() || this.state.getArtifact(artifact.id,{owner_scope:scope})?.status!=='approved') throw new Error('工具权限或任务在调用期间已失效')
-      this.state.recordInvocation(event.id, artifact.id, digest(JSON.stringify(value)))
-      return {...(generated?{tool_name:artifact.body.tool,output:value}:value),artifact_id:artifact.id,tool_version:artifact.body.digest,untrusted_source:true}
+      assertCurrent()
+      const result=JSON.stringify(value)
+      const saved=parameters.spec?.access?.save_result===true?this.assets.put({bytes:Buffer.from(result),
+        kind:'report',media_type:'application/json',visibility:'owner',source_ref:artifact.id,
+        manifest:{workflow_artifact_id:artifact.id,workflow_event_id:event.id}}):null
+      this.state.recordInvocation(event.id,artifact.id,digest(result),saved?.id)
+      return {...(generated?{tool_name:artifact.body.tool,output:value}:value),artifact_id:artifact.id,tool_version:artifact.body.digest,
+        ...(saved?originCall?{saved_privately:true}:{result_asset_id:saved.id}:{}),untrusted_source:true}
     } finally { originCall?.signal?.removeEventListener('abort',abort);this.#invocations.delete(controller) }
   }
 
@@ -560,15 +616,122 @@ export class NativeWorkflow {
     try { await this.schedule()?.edit({id:wake.host_schedule_id,action:'update',patch:{active:false}}) } catch (error) { this.warn(error) }
   }
 
+  #commitmentCurrent(event,wake){
+    const {owner_scope,original_task_id,session_id}=event.envelope
+    if(!this.enabled()||this.#closed||!this.commitmentReminders?.canSchedule()||!this.activeOwner(owner_scope)||!this.state.wakeParentActive(event.id)||
+      this.state.getWake(wake.id)?.revision!==wake.revision)return null
+    const record=this.commitmentReminders?.reminderRecord(original_task_id,owner_scope)
+    return record?.requested&&['pending','blocked'].includes(record.status)&&record.session_id===session_id&&
+      record.revision===wake.data?.commitment_revision&&record.due_at===wake.due_at?record:null
+  }
+
+  async #commitmentScheduleEntries(timing,event,wake){
+    const prompt=WORKFLOW_WAKE+wake.id+' '+wake.revision
+    const entries=await timing.catalog()
+    if(!Array.isArray(entries))throw new Error('DSH 没有返回可核对的约定日程目录')
+    return entries.filter(row=>row.kind==='at'&&row.prompt===prompt&&Date.parse(row.scheduledAt)===wake.due_at&&
+      row.target?.kind==='session'&&row.target.sessionId===event.envelope.session_id)
+  }
+
+  async #retireCommitmentWake(timing,event,wake,canDispatch){
+    const schedules=await this.#commitmentScheduleEntries(timing,event,wake)
+    for(const schedule of schedules){
+      if(!canDispatch())return false
+      if(schedule.status==='active')await timing.edit({id:schedule.id,action:'update',patch:{active:false},
+        ...(schedule.updatedAt?{expectedUpdatedAt:schedule.updatedAt}:{})},event.envelope.session_id)
+    }
+    if(!canDispatch()||(await this.#commitmentScheduleEntries(timing,event,wake)).some(row=>row.status==='active'))return false
+    if(!canDispatch())return false
+    this.state.cancelWake(wake.id,{expected_revision:wake.revision})
+    return true
+  }
+
+  async #syncCommitmentReminder(timing,intent,canDispatch){
+    const source_key='commitment-reminder:'+intent.id
+    let event=this.state.getEvent(workflowEventId('task_result',source_key))
+    const row=this.activeOwner(intent.owner_scope)&&this.commitmentReminders.reminderRecord(intent.id,intent.owner_scope)
+    const wanted=row?.requested&&['pending','blocked'].includes(row.status)&&Number.isSafeInteger(row.due_at)
+    if(!event&&!wanted)return true
+    if(!event){
+      if(!await this.originSession?.(row.session_id,row.owner_scope)||!canDispatch())return false
+      event=this.state.recordEvent({source:'task_result',source_key,route:commitmentReminderRoute,visibility:'owner',
+        session_id:row.session_id,owner_scope:row.owner_scope,original_task_id:row.id}).event
+    }
+    const id=wakeId(event.id),sessionId=event.envelope.session_id
+    let wake=this.state.getWake(id)
+    if(wake&&wake.status!=='canceled'&&(!wanted||!this.#commitmentCurrent(event,wake))){
+      if(!await this.#retireCommitmentWake(timing,event,wake,canDispatch))return false
+      wake=this.state.getWake(id)
+    }
+    if(!wanted)return true
+    if(!canDispatch()||!await this.originSession?.(sessionId,intent.owner_scope)||!canDispatch())return false
+    const current=this.commitmentReminders.reminderRecord(intent.id,intent.owner_scope)
+    if(!current||!current.requested||!['pending','blocked'].includes(current.status)||current.revision!==row.revision||
+      current.due_at!==row.due_at||current.session_id!==sessionId)return false
+    if(wake?.status==='fired'&&this.#commitmentCurrent(event,wake))return true
+    if(!wake||wake.status==='canceled'){
+      if(current.due_at<=this.now()+1000)return true
+      wake=this.state.putWake({id,event_id:event.id,expected_revision:wake?.revision??0,due_at:current.due_at,
+        data:{commitment_revision:current.revision}})
+    }
+    if(!this.#commitmentCurrent(event,wake))return false
+    if(wake.host_schedule_id)return true
+    const candidates=await this.#commitmentScheduleEntries(timing,event,wake)
+    if(!canDispatch()||!this.#commitmentCurrent(event,wake)||candidates.length>1)return false
+    let [schedule]=candidates
+    if(!schedule){
+      if(wake.due_at<=this.now()+1000)return true
+      schedule=await timing.create({title:'欧鲸鲸约定到期',timing:{kind:'at',at:new Date(wake.due_at).toISOString()},
+        target:{kind:'session',sessionId},prompt:WORKFLOW_WAKE+wake.id+' '+wake.revision},sessionId)
+    }
+    if(!canDispatch()||!this.#commitmentCurrent(event,wake)||!schedule?.id||schedule.kind!=='at'||
+      Date.parse(schedule.scheduledAt)!==wake.due_at||schedule.target?.kind!=='session'||schedule.target.sessionId!==sessionId)return false
+    this.state.bindWakeSchedule(id,{expected_revision:wake.revision,schedule_id:schedule.id})
+    return true
+  }
+
+  async #reconcileCommitmentReminders(canDispatch){
+    if(!this.commitmentReminders)return
+    const timing=this.schedule()
+    if(!timing?.create||!timing?.catalog||!timing?.history||!timing?.edit)return
+    const current=()=>canDispatch()&&this.commitmentReminders.canSchedule()
+    let pending=this.commitmentReminders.reminderCandidates({after:this.#commitmentReminderCursor})
+    if(!pending.length&&this.#commitmentReminderCursor){
+      this.#commitmentReminderCursor=0
+      pending=this.commitmentReminders.reminderCandidates()
+    }
+    for(const intent of pending){
+      if(!current())return
+      this.#commitmentReminderCursor=intent.sequence
+      try{
+        if(await this.#syncCommitmentReminder(timing,intent,current)&&current())this.commitmentReminders.finishReminderSync(intent)
+      }catch(error){this.warn(error)}
+    }
+  }
+
   async #checkWake(turn, sessionId) {
-    const wake=this.state.getWake(turn.id), event=this.state.getEvent(wake?.event_id??'')
+    let wake=this.state.getWake(turn.id)
+    const event=this.state.getEvent(wake?.event_id??'')
+    const commitmentReminder=event?.envelope.route===commitmentReminderRoute
+    // A host delivery can race process restart before its schedule ID was stored.
+    // Only the exact existing catalog entry can repair that missing binding.
+    if(commitmentReminder&&wake?.revision===turn.revision&&!wake.host_schedule_id&&wake.status==='pending'&&
+      turn.scheduleId&&turn.occurrenceAt===wake.due_at&&event.envelope.session_id===sessionId&&this.#commitmentCurrent(event,wake)){
+      const timing=this.schedule()
+      const matches=timing?.catalog?await this.#commitmentScheduleEntries(timing,event,wake):[]
+      if(matches.length!==1||matches[0].id!==turn.scheduleId||this.#turns.get(sessionId)!==turn||!this.#commitmentCurrent(event,wake))
+        return {status:'inactive'}
+      wake=this.state.getWake(wake.id)
+      if(!wake.host_schedule_id)wake=this.state.bindWakeSchedule(wake.id,{expected_revision:wake.revision,schedule_id:turn.scheduleId})
+    }
     if (wake?.revision!==turn.revision || event?.envelope.session_id!==sessionId || !wake?.host_schedule_id || wake.due_at>this.now() ||
         !this.state.wakeParentActive(event.id) ||
         turn.scheduleId!==undefined && (turn.scheduleId!==wake.host_schedule_id || turn.occurrenceAt!==wake.due_at)) return {status:'inactive'}
     const origin=event.envelope.route===originReminderRoute
     const current=()=>!this.#closed && this.enabled() && this.#turns.get(sessionId)===turn &&
       this.activeOwner(event.envelope.owner_scope) && this.state.wakeParentActive(event.id) && this.state.getWake(wake.id)?.revision===turn.revision&&
-      (!origin||this.#originCurrent(event,wake))
+      (!origin||this.#originCurrent(event,wake))&&
+      (!commitmentReminder||!!this.#commitmentCurrent(event,wake))
     // The host wakes the agent before committing the matching delivery receipt.
     for (const wait of wakeReceiptBackoff) {
       if (wait) await delay(wait)
@@ -579,6 +742,11 @@ export class NativeWorkflow {
       const fired=this.state.fireWake(wake.id,{expected_revision:turn.revision,schedule_id:wake.host_schedule_id,message_id:turn.message_id})
       if (!fired) return {status:'inactive'}
       if(origin)return this.#resumeOrigin(event,wake,fired)
+      if(commitmentReminder){
+        const commitment=this.#commitmentCurrent(event,wake)
+        return commitment?{status:'due',commitment_id:commitment.id,revision:commitment.revision,quote:commitment.quote,
+          due_at:new Date(commitment.due_at).toISOString()}: {status:'inactive'}
+      }
       return {status:'due',event_id:fired.event.id,reason:wake.data.reason,source_event_id:event.id,
         revision:wake.revision,read_available:typeof this.readWake==='function'&&!!wake.data.snapshot_id}
     }
@@ -682,8 +850,9 @@ export class NativeWorkflow {
       const scope=event.envelope.owner_scope
       let artifact=this.state.putArtifact({event_id:event.id,decision_revision:row.decision_revision,key:staged.digest,
         owner_scope:scope,body:{digest:staged.digest,job_id:row.id,tool:spec?.name??toolName,verified:true,fixtures:proof.fixtures,
-          ...(spec?{contract_digest:proof.spec_digest,description:spec.description}:{})},expires_at:event.envelope.expires_at})
-      if (!spec && this.options.allowCompare===true) artifact=this.state.approveArtifact(artifact.id,{owner_scope:scope,digest:artifact.digest})
+          ...(spec?{contract_digest:proof.spec_digest,description:spec.description,...(spec.access?{access:spec.access}:{})}:{})},expires_at:event.envelope.expires_at})
+      const mayAutoEnable=spec?!spec.access&&this.autoEnableOffline()===true:this.options.allowCompare===true
+      if(mayAutoEnable)artifact=this.state.approveArtifact(artifact.id,{owner_scope:scope,digest:artifact.digest})
       return finish('completed',{status:artifact.status==='approved'?'ready':'等待主人授权',artifact_id:artifact.id,...metadata})
     } catch (error) {
       const status=statuses[error?.code]??'开发会话未完成'
@@ -768,6 +937,7 @@ export class NativeWorkflow {
     const queue=()=>this.idle()?null:ownerToolKeys
     const run=(async()=>{
       await this.#reconcileOriginReminders(canDispatch)
+      if(canDispatch())await this.#reconcileCommitmentReminders(canDispatch)
       if(!canDispatch())return
       const readyContinuations=this.state.listReadyContinuations({limit:4,keys:queue()})
       for (const row of readyContinuations) {

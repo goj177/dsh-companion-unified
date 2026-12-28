@@ -8,11 +8,35 @@ const sourceType='native_scheduled_rounds'
 const sid=exec=>exec?.agent?.session?.header?.id??exec?.agent?.session?.id??''
 const validId=s=>typeof s==='string'&&s.length>0&&s.length<=240&&!/[\0\r\n]/.test(s)
 
+// Newer DSH versions bind a schedule to an explicit target and use edit for
+// deletion. Keep the owner/session checks of the original schedule interface.
+function roundSchedule(host){
+  if(!host?.edit||host.delete||!host.catalog||!host.create||!host.history)return host
+  const sessionIdOf=row=>row?.target?.kind==='session'?row.target.sessionId:undefined
+  const record=row=>({...row,sessionId:sessionIdOf(row)})
+  return {
+    catalog:async()=>(await host.catalog()).map(record),
+    create:async(sessionId,{title,prompt,every_seconds})=>record(await host.create({
+      title,prompt,timing:{kind:'every',every_seconds},target:{kind:'session',sessionId}
+    },sessionId)),
+    async history({id,sessionId,limit}){
+      const page=await host.history({id,limit})
+      return {...page,records:page.id===id?page.records?.filter(row=>row.targetSessionId===sessionId):[]}
+    },
+    async delete({id,sessionId}){
+      const row=(await host.catalog()).find(item=>item.id===id)
+      if(!row)return {id,code:'schedule_not_found'}
+      if(sessionIdOf(row)!==sessionId)throw Error('日程已更换目标会话，原计划不能删除')
+      return host.edit({id,action:'delete'},sessionId)
+    },
+  }
+}
+
 /** Owner-bound DSH schedules grant only bounded rounds or native inbox checks. */
 export class NativeScheduledRounds{
   constructor({store,activity,platforms,schedule,current_agent,owner_entity_id,now=Date.now}={}){
     if(!(store instanceof NativeStore)||!activity?.runOneRound||typeof schedule!=='function'||typeof current_agent!=='function'||typeof owner_entity_id!=='function')throw Error('定时浏览需要原生存储、队列和宿主日程服务')
-    Object.assign(this,{store,activity,platforms,schedule,current_agent,owner_entity_id,now})
+    Object.assign(this,{store,activity,platforms,schedule:()=>roundSchedule(schedule()),current_agent,owner_entity_id,now})
     this.monitorCreations=new Map();this.monitorExpirations=new Map();this.monitorPoll=null
   }
   _session(exec){const id=sid(exec);if(!validId(id)||this.current_agent(id)!==exec.agent)throw Error('定时浏览未绑定当前真实SDK会话');return id}

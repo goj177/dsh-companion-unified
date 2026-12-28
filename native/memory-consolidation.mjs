@@ -65,7 +65,7 @@ export class NativeMemoryConsolidation {
     if(this.is_idle({exclude_task_id})!==true)return false
     // Include all real foreground queues, including new @ replies, publication,
     // ordinary chat and already-due exploration. Maintenance never reserves ahead.
-    return !this.store.db.prepare("SELECT id FROM actions WHERE kind LIKE 'activity.%' AND (status IN ('leased','running') OR status='queued' AND not_before<=?) AND id<>? LIMIT 1").get(this._now(),exclude_task_id)
+    return !this.store.db.prepare("SELECT id FROM actions WHERE status IN ('leased','running','queued') AND kind LIKE 'activity.%' AND (status<>'queued' OR not_before<=?) AND id<>? LIMIT 1").get(this._now(),exclude_task_id)
   }
   _gate(exclude_task_id=''){
     if(!this._leader())return 'not_leader'

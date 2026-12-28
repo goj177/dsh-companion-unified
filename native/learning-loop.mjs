@@ -41,7 +41,8 @@ const keyText=(v,max=512)=>{if(typeof v!=='string'||!v||v.length>max||/[\0\r\n]/
 const arrayText=(value,max,count)=>{if(!Array.isArray(value)||!value.length||value.length>count)throw new Error('学习卡需要明确场景、触发线索和避用条件');const out=[...new Set(value.map(v=>text(v,max)))];if(out.some(v=>!v))throw new Error('学习卡场景不能为空');return out}
 const boundIds=c=>new Set(Array.isArray(c.bound_evidence_ids)?c.bound_evidence_ids:[])
 const stop=new Set('一个 这个 那个 可以 应该 不要 不宜 不适合 时候 场景 情境 内容 对方 别人 有人 我们 自己 他们 出现 使用 表达 情况 关于 以及 对于'.split(' '))
-const terms=value=>[...new Set((typeof Intl.Segmenter==='function'?[...new Intl.Segmenter('zh',{granularity:'word'}).segment(normal(value))].filter(x=>x.isWordLike).map(x=>x.segment):normal(value).match(/[\p{Script=Han}]{2,6}|[a-z0-9]{2,20}/gu)??[]).filter(x=>x.length>1&&!stop.has(x)))].slice(0,40)
+const segmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter('zh',{granularity:'word'}):null
+const terms=value=>[...new Set((segmenter?[...segmenter.segment(normal(value))].filter(x=>x.isWordLike).map(x=>x.segment):normal(value).match(/[\p{Script=Han}]{2,6}|[a-z0-9]{2,20}/gu)??[]).filter(x=>x.length>1&&!stop.has(x)))].slice(0,40)
 // A reaction word or an approximate count alone does not identify a scene.
 // Retain them in the saved card; only exclude them as automatic recall anchors.
 const weakCues=new Set('离谱 好笑 搞笑 看到 看见 看着 回复 发帖 帖子 开头 句尾 句末 常跟 一类 一下 列举 越长 越多 很多 多个 几十 上百 几百 这样 那样 这个 那个 这些 那些'.split(' '))
@@ -67,6 +68,7 @@ function contextOf(input={}){
   return c
 }
 const ownerSurface=c=>c.owner_authorized&&c.visibility!=='public'&&!(c.platform==='qq'&&c.conversation_id.startsWith('group:'))&&!(c.platform==='bilibili'&&/^(?:comment:|live:)/.test(c.conversation_id))
+const platformFits=(v,c)=>!v.content?.applies_to?.includes('仅限来源平台')||v.platform===c.platform||ownerSurface(c)
 const readable=(v,c)=>v.visibility==='public'||ownerSurface(c)||v.visibility==='conversation'&&v.platform===c.platform&&v.conversation_id===c.conversation_id
 const personalDetail=/(?:https?:\/\/|@|(?:\d[\s-]*){6}|手机(?:号|号码)|电话|邮箱|住址|详细地址|身份证|密码|密钥|私下说的|只在私聊|仅限私聊|(?:我|他|她|对方|主人).{0,6}(?:真名|本名|住在|诊断|病历|号码))/iu
 function sharedQQExpression(value){
@@ -92,7 +94,26 @@ function quoteOnlyFromSelf(row,quote,store){
   return lines.length>0&&lines.every(line=>{const id=/\buid\s*=\s*([1-9]\d*)\b/.exec(line)?.[1]??/^\s*([1-9]\d{2,})\s/.exec(line)?.[1];return id===self})
 }
 
+// Cache only compiled public cues. Visibility, usage, exclusions and the
+// current revision are checked again on every turn. Never cache a query.
+const anchors=(card,compiled)=>{
+  const content=card.content,compile=()=>({
+    avoid:content.avoid_in.flatMap(avoidConditions),
+    cues:content.cues.flatMap(v=>[normal(v),...terms(v)])
+  })
+  if(card.visibility!=='public'||!compiled)return compile()
+  const key=JSON.stringify([content.cues,content.avoid_in])
+  let result=compiled.get(key)
+  if(!result){
+    result=compile()
+    if(compiled.size>=1000)compiled.delete(compiled.keys().next().value)
+    compiled.set(key,result)
+  }
+  return result
+}
+
 export class NativeLearningLoop{
+  compiled=new Map()
   constructor({store,now=store?.now??Date.now}={}){if(!(store instanceof NativeStore)||typeof now!=='function')throw new Error('学习闭环必须使用原生NativeStore');this.store=store;this.now=now}
   _now(){const n=this.now();if(!Number.isSafeInteger(n)||n<0)throw new Error('学习闭环时钟无效');return n}
   _config(){const row=this.store.getDocument('learning-loop');if(row&&row.type!=='learning_loop')throw new Error('学习闭环配置类型无效');const value=row?.value??LEARNING_LOOP_DEFAULTS;return{document:row,enabled:this.store.getDocument('settings')?.value.enabled!==false&&this.store.getDocument('learning')?.value.enabled!==false&&value.enabled!==false,policy:{...LEARNING_LOOP_DEFAULTS.policy,...value.policy}}}
@@ -117,7 +138,7 @@ export class NativeLearningLoop{
     if(c.verified_human_source===true&&op?.id===id&&typeof op.text==='string'&&op.platform===c.platform&&op.conversation_id===c.conversation_id&&(!c.actor_uid||op.actor_uid===c.actor_uid))return{id,text:op.text,platform:op.platform,conversation_id:op.conversation_id,actor_uid:op.actor_uid,source_type:'user',direction:'in',visibility:op.platform==='harness'?'owner':'conversation',source_at:op.source_at,source:{kind:'user',pipeline:'trusted-human-operation'}}
     return null
   }
-  _registered(id){return !!this.store.db.prepare("SELECT 1 FROM journal_events WHERE source_type='native_learning' AND json_extract(metadata_json,'$.subtype')='learning_observation' AND (json_extract(metadata_json,'$.evidence_id')=? OR EXISTS(SELECT 1 FROM json_each(metadata_json,'$.evidence_ids') WHERE value=?)) LIMIT 1").get(id,id)}
+  _registered(id){return !!this.store.db.prepare("SELECT 1 FROM journal_events WHERE source_type='native_learning' AND json_extract(metadata_json,'$.subtype')='learning_observation' AND (json_extract(metadata_json,'$.evidence_id')=? OR EXISTS(SELECT 1 FROM json_each(metadata_json,'$.evidence_ids') WHERE value=?)) ORDER BY rowid DESC LIMIT 1").get(id,id)}
   _public(row,registered_ids){return row?.visibility==='public'&&row.direction==='observation'&&row.source_type==='platform'&&row.status==='confirmed'&&row.confirmation==='source_observation'&&row.source.kind==='platform_read'&&row.source.explicit===true&&(registered_ids===undefined?this._registered(row.id):registered_ids.has(row.id))}
   _human(row,c){return !!row&&row.source_type==='user'&&row.direction==='in'&&['user','human','user_statement'].includes(row.source?.kind)&&boundIds(c).has(row.id)&&row.platform===c.platform&&row.conversation_id===c.conversation_id&&(!c.actor_uid||row.actor_uid===c.actor_uid)&&!['rejected','unknown'].includes(row.status)}
   _content(input,c){
@@ -190,8 +211,8 @@ export class NativeLearningLoop{
   _match(card,query,scene='',seriousFlag=false){
     const body=normal(query+' '+scene),meaning=card.content
     if(!body.trim()||card.kind==='meme'&&(seriousFlag||serious(body)||explanation(body)))return 0
-    const avoid=meaning.avoid_in.flatMap(avoidConditions);if(avoid.some(x=>body.includes(x)))return 0
-    const cues=meaning.cues.flatMap(v=>[normal(v),...terms(v)]),hit=cues.filter(x=>x.length>1&&(cueAnchor(x)||card.kind==='meme'&&x===normal(meaning.label)&&/^\d{2,}$/.test(x))&&body.includes(x));if(!hit.length)return 0
+    const {avoid,cues}=anchors(card,this.compiled);if(avoid.some(x=>body.includes(x)))return 0
+    const hit=cues.filter(x=>x.length>1&&(cueAnchor(x)||card.kind==='meme'&&x===normal(meaning.label)&&/^\d{2,}$/.test(x))&&body.includes(x));if(!hit.length)return 0
     return hit.reduce((n,x)=>n+Math.min(10,x.length),0)+meaning.applies_to.flatMap(terms).filter(x=>body.includes(x)).length*2
   }
   select(input={},trusted={}){
@@ -201,7 +222,7 @@ export class NativeLearningLoop{
     const state=this._state().value,now=this._now(),recent=state.usages.filter(x=>x.at>=now-config.policy.recent_window_minutes*MINUTE),blocked=new Set(state.blocks.filter(x=>x.context_hash===c.context_hash).map(x=>x.card_id)),rows=[]
     const bars=excludedLearningBars(this.store)
     for(const row of this._rows()){
-      const v=row.value;if(!['trial','active'].includes(v.status)||blocked.has(row.id))continue
+      const v=row.value;if(!['trial','active'].includes(v.status)||blocked.has(row.id)||!platformFits(v,c))continue
       const canRead=readable(v,c),shared=canRead?null:sharedQQExpression(v)
       if(!canRead&&!shared)continue
       const score=this._match(v,query,scene,input.serious===true||c.serious===true);if(!score||learningEvidenceExcluded(this.store,v.evidence_ids,bars))continue
@@ -360,7 +381,7 @@ export class NativeLearningLoop{
     if(input.platform!==undefined&&!PLATFORMS.includes(input.platform))throw new Error('学习检索平台无效')
     if(!Number.isSafeInteger(limit)||limit<0||!Number.isSafeInteger(cap)||cap<0)throw new Error('学习记忆索引分页无效')
     if(!this._config().enabled||!query)return{items:[],text:'',chars:0,untrusted:true,model_calls:0}
-    const blocked=new Set(this._state().value.blocks.filter(x=>x.context_hash===c.context_hash).map(x=>x.card_id)),words=terms(query),scored=this._rows().filter(row=>['trial','active'].includes(row.value.status)&&readable(row.value,c)&&!blocked.has(row.id)&&(input.platform===undefined||row.value.platform===input.platform)).map(row=>{const v=row.value,body=normal(v.content.label+' '+v.content.meaning+' '+v.content.cues.join(' ')+' '+v.content.applies_to.join(' '));return{row,score:(normal(query).includes(normal(v.content.label))?20:0)+words.reduce((n,w)=>n+(body.includes(w)?Math.min(8,w.length):0),0)}}).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.row.id.localeCompare(b.row.id))
+    const blocked=new Set(this._state().value.blocks.filter(x=>x.context_hash===c.context_hash).map(x=>x.card_id)),words=terms(query),scored=this._rows().filter(row=>['trial','active'].includes(row.value.status)&&readable(row.value,c)&&platformFits(row.value,c)&&!blocked.has(row.id)&&(input.platform===undefined||row.value.platform===input.platform)).map(row=>{const v=row.value,body=normal(v.content.label+' '+v.content.meaning+' '+v.content.cues.join(' ')+' '+v.content.applies_to.join(' '));return{row,score:(normal(query).includes(normal(v.content.label))?20:0)+words.reduce((n,w)=>n+(body.includes(w)?Math.min(8,w.length):0),0)}}).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.row.id.localeCompare(b.row.id))
     const items=[],lines=[],bars=excludedLearningBars(this.store);let used=0
     for(const{row}of scored){if(items.length>=limit)break;if(learningEvidenceExcluded(this.store,row.value.evidence_ids,bars))continue;const v=row.value,item={id:row.id,label:v.content.label,status:v.status,summary:truncate('含义：'+v.content.meaning+'；适用：'+v.content.applies_to.join('、')+'；避用：'+v.content.avoid_in.join('、'),120)},line=item.id+' '+item.label+'（'+item.status+'）：'+item.summary,size=line.length+(lines.length?1:0);if(used+size>cap)continue;items.push(item);lines.push(line);used+=size}
     return{items,text:lines.join('\n'),chars:used,untrusted:true,model_calls:0}
@@ -380,25 +401,34 @@ export class NativeLearningLoop{
     return{item,usages,feedback,version_history,model_calls:0}
   }
   _sourceRows(){return this.store.db.prepare("SELECT id,platform,ref,source_at,metadata_json FROM journal_events WHERE source_type='native_learning' AND json_extract(metadata_json,'$.subtype')='learning_observation' ORDER BY source_at DESC,rowid DESC").all()}
+  _reviewTable(){
+    return this.store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_learning_review_batches'").get()
+      ?'journal_events INDEXED BY idx_learning_review_batches':'journal_events'
+  }
   _reviewLedger(state,policy){
     const current=new Map(state.reviews.map(x=>[x.evidence_id,x])),history=new Map(),queued=new Set()
-    for(const row of this.store.db.prepare("SELECT source_at,metadata_json FROM journal_events WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch' ORDER BY rowid").all()){
+    for(const row of this.store.db.prepare(`SELECT source_at,metadata_json FROM ${this._reviewTable()} WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch' ORDER BY rowid`).all()){
       const meta=JSON.parse(row.metadata_json)
       for(const id of meta.evidence_ids??[]){if(current.has(id))continue;const snapshot=meta.reviews?.find(x=>x.evidence_id===id);if(snapshot){history.set(id,snapshot);continue}const old=history.get(id)??{evidence_id:id,attempts:0,retry_after:0,completed_at:0,status:'queued',last_task_id:''};if(['done','skipped'].includes(old.status))continue;const key=id+'\0'+meta.task_id;if(meta.outcome==='queued'&&!queued.has(key)){old.attempts++;queued.add(key)}old.status=meta.outcome;old.last_task_id=meta.task_id;old.retry_after=meta.outcome==='queued'?row.source_at+15*MINUTE:meta.outcome==='failed'?row.source_at+policy.review_retry_minutes*MINUTE:0;old.completed_at=['done','skipped'].includes(meta.outcome)?row.source_at:0;history.set(id,old)}
     }
     return new Map([...history,...current])
   }
-  pendingSources(input={},trusted={}){
-    fields(input,['limit','manual','count_when_ineligible']);const c=contextOf(trusted),config=this._config(),now=this._now(),limit=Math.min(10,input.limit??config.policy.review_sources_per_batch);if(!Number.isSafeInteger(limit)||limit<0)throw new Error('学习整理数量无效')
+  reviewWindow(manual=false){
+    const config=this._config(),now=this._now()
     const {midnight}=shanghaiTime(now),tomorrow=midnight+DAY
-    const manual=input.manual===true&&ownerSurface(c),daily=config.policy.review_once_daily===true&&!manual
+    const daily=config.policy.review_once_daily===true&&!manual
     const max_per_day=daily?Math.min(1,config.policy.review_max_per_day):config.policy.review_max_per_day
-    const batches=this.store.db.prepare("SELECT source_at,metadata_json FROM journal_events WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch' AND json_extract(metadata_json,'$.outcome')='queued' ORDER BY source_at DESC").all()
+    const since=daily?midnight:Math.min(midnight,now-config.policy.review_interval_minutes*MINUTE)
+    const batches=this.store.db.prepare(`SELECT source_at,metadata_json FROM ${this._reviewTable()} WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch' AND source_at>=? AND json_extract(metadata_json,'$.outcome')='queued' ORDER BY source_at DESC`).all(since)
     const used_today=new Set(batches.filter(row=>row.source_at>=midnight&&row.source_at<tomorrow).map(row=>JSON.parse(row.metadata_json)).filter(batch=>!daily||batch.manual!==true).map(batch=>batch.task_id)).size
     const interval_at=daily?0:(batches[0]?.source_at??0)+config.policy.review_interval_minutes*MINUTE
     const next_at=Math.max(interval_at,used_today>=max_per_day?tomorrow:0)
     const eligible=config.enabled&&used_today<max_per_day&&(manual||now>=next_at)
-    const review={eligible,next_at,used_today,max_per_day}
+    return {eligible,next_at,used_today,max_per_day}
+  }
+  pendingSources(input={},trusted={}){
+    fields(input,['limit','manual','count_when_ineligible']);const c=contextOf(trusted),config=this._config(),now=this._now(),limit=Math.min(10,input.limit??config.policy.review_sources_per_batch);if(!Number.isSafeInteger(limit)||limit<0)throw new Error('学习整理数量无效')
+    const review=this.reviewWindow(input.manual===true&&ownerSurface(c)),{eligible}=review
     if(!eligible&&input.count_when_ineligible===false)return{items:[],pending_count:null,review,model_calls:0}
     const state=this._state().value
     const candidates=[],seen=new Set(),ledger=this._reviewLedger(state,config.policy),sources=this._sourceRows().map(row=>{const m=JSON.parse(row.metadata_json);return m.evidence_ids??(m.evidence_id?[m.evidence_id]:[])})

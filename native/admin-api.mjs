@@ -1,4 +1,5 @@
 import {inspectTiebaBlacklist} from './tieba-blacklist.mjs'
+import {updateTiebaLocalIgnore} from './tieba-local-ignore.mjs'
 import {nativeOwnerDailyReport} from './owner-reports.mjs'
 import { NativeStore } from './store.mjs'
 import {ownerActivityReports,ownerActivitySummary} from './activity-report.mjs'
@@ -8,11 +9,11 @@ import { NativeDiary } from './diary.mjs'
 import { isPlainObject, validateJson } from './contracts.mjs'
 import {NativeUpdateChecker,NativeUpdateInstaller} from './update-check.mjs'
 import {canonicalBar} from './tieba-atmosphere.mjs'
-import {NativeChannelModules,nativeModuleActivationEnabled,nativeModuleEnabled,tiebaModerationModuleId} from './channel-modules.mjs'
+import {NativeChannelModules,channelModuleIds,nativeModuleEnabled,tiebaModerationModuleId} from './channel-modules.mjs'
 
 export const NATIVE_ADMIN_BASE='/api/companion/v3'
 const PLATFORMS=['qq','bilibili','tieba']
-const WORKFLOW_CONTROL_KEYS=['enabled',...PLATFORMS,'activity','origin_reminder']
+const WORKFLOW_CONTROL_KEYS=['enabled',...PLATFORMS,'activity','origin_reminder','offline_tools']
 const WORKFLOW_TRACE_PLATFORMS=[...PLATFORMS,'harness']
 const EDITABLE_DOCUMENTS=new Set(['settings','activity','mood','hormone','speech','learning','learning-loop','qq','tieba','bilibili','bilibili-inbox'])
 const PRIVATE_FIELD=/^(?:access_token|refresh_token|api_key|app_secret|password|credentials?|credential_ref|cookies?|csrf|bili_jct|sessdata|buvid\d*|bduss|stoken)$/i
@@ -75,10 +76,10 @@ function send(res,status,value){res.writeHead(status,{'content-type':'applicatio
 const unavailable=message=>Object.assign(new Error(message||'此功能尚未就绪'),{httpStatus:503})
 const ownerContext={platform:'harness',conversation_id:'local-settings',owner_authorized:true,include_secret:false}
 
-async function snapshotPart(load,fallback){
+async function snapshotPart(load,fallback,timeout=4000){
   let timer
   try{
-    return await Promise.race([Promise.resolve().then(load),new Promise(resolve=>{timer=setTimeout(()=>resolve(fallback),4000)})])
+    return await Promise.race([Promise.resolve().then(load),new Promise(resolve=>{timer=setTimeout(()=>resolve(fallback),timeout)})])
   }catch{return fallback}finally{clearTimeout(timer)}
 }
 
@@ -88,22 +89,22 @@ function moduleCatalog(settings,workflowStatus,managed){
   const builtIn=(id,title,status,description,section)=>({id,title,kind:'built_in',status,description,...(section?{section}:{})})
   const status=enabled=>typeof enabled!=='boolean'?'unavailable':enabled&&globallyEnabled?'enabled':'disabled'
   return [
-    builtIn('core','欧鲸鲸核心',status(settings?.enabled),'提供大肥鱼的会话、身份和运行状态。','overview/status'),
+    builtIn('core','欧鲸鲸核心',status(settings?.enabled),'提供助手的会话、身份和运行状态。','overview/status'),
     builtIn('workflow','任务流程',workflowStatus,'管理本机任务、约定提醒、工具与原任务续接。'),
     builtIn('memory','共享记忆',status(hasSettings?settings.memory?.enabled!==false:undefined),'跨会话使用已保存的经历、熟人和学习记录。','memory/settings'),
-    builtIn('diary','日记',status(hasSettings?true:undefined),'查看大肥鱼的公开日记和私密日记。','memory/diary'),
+    builtIn('diary','日记',status(hasSettings?true:undefined),'查看助手的公开日记和私密日记。','memory/diary'),
     ...managed,
   ]
 }
 
-export function createNativeAdminApi({store,profiles=new NativeProfileService({store}),memory=new NativeMemory(store),diary=new NativeDiary({store}),activity,hormone,learning_loop,reply_learning,consolidate_learning,tieba_atmosphere,persona_export,tieba_diagnostics,reconcile_publication,dialogue_style_preview,expression_library,tieba_moderation,assert_tieba_mutable,review_tieba_blacklist,
+export function createNativeAdminApi({store,profiles=new NativeProfileService({store}),memory=new NativeMemory(store),diary=new NativeDiary({store}),activity,hormone,learning_loop,reply_learning,consolidate_learning,tieba_atmosphere,tieba_corpus,persona_export,tieba_diagnostics,reconcile_publication,dialogue_style_preview,expression_library,tieba_moderation,assert_tieba_mutable,review_tieba_blacklist,
   platforms={},people,people_detail,people_source,people_summarize,people_summary_enabled=()=>true,affinities,portability,school,model_default,connection,on_change,updates=new NativeUpdateChecker(),workflow_module_status=()=> 'unavailable',
   workflow_control_status,configure_workflow_control,workflow_trace,workflow_tools,update_manager,update_archive_root,update_writable=()=>true,module_controls_writable=()=>true}={}){
   if(!(store instanceof NativeStore))throw new Error('新版设置必须使用NativeStore')
   const moduleControls=new NativeChannelModules({store,writable:module_controls_writable})
   const moderationActive=()=>!!tieba_moderation&&nativeModuleEnabled(store,tiebaModerationModuleId)
   const requireModeration=()=>{
-    if(!moderationActive())throw unavailable('请先在模块管理中安装并启用贴吧及贴吧-吧务管理')
+    if(!moderationActive())throw unavailable('请先在模块管理中安装贴吧及贴吧-吧务管理')
   }
   const installer=typeof update_manager==='function'&&typeof update_archive_root==='string'
     ?new NativeUpdateInstaller({checker:updates,manager:update_manager,archive_root:update_archive_root}):null
@@ -115,28 +116,68 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
   const activityStatus=async()=>activity?.status?await activity.status():{tasks:[],blocks:[],available:false}
   const ownerActivity=async()=>ownerActivityReports(store,await activityStatus(),{reply_learning})
   const compactActivity=async()=>ownerActivitySummary(await activityStatus())
+  const statusReads=new Map()
+  const pendingStatus={status:'pending',message:'正在读取账号状态…'}
+  function readPlatformStatus(platform){
+    const current=statusReads.get(platform)
+    if(current)return current
+    // The home summary only waits 100 ms. A platform tab can finish that same
+    // read, but a stalled service must not permanently hold this slot.
+    const pending=snapshotPart(async()=>{
+      try{return await platforms[platform]?.status?.()}
+      catch{return {status:'error',message:'平台状态暂时无法读取'}}
+    },pendingStatus)
+      .finally(()=>{if(statusReads.get(platform)===pending)statusReads.delete(platform)})
+    statusReads.set(platform,pending)
+    return pending
+  }
+  const homeOverview=async(accountStates)=>{
+    const summaries=Promise.all(PLATFORMS.map(async platform=>{
+      const state=await snapshotPart(()=>readPlatformStatus(platform),pendingStatus,100)??{status:'unavailable'}
+      const label=Object.fromEntries(['status','login_state','message','reason','connected','credential_configured']
+        .filter(key=>['string','boolean'].includes(typeof state[key])).map(key=>[key,state[key]]))
+      // Reuse an already completed status for the first paint of the account
+      // tab. Its dedicated request still refreshes the account and inbox.
+      if(accountStates&&state.status!=='pending'&&state.status!=='error'){
+        const name=state.account?.name??state.account?.nickname
+        accountStates[platform]={...label,authenticated:state.authenticated===true,
+          ...(typeof name==='string'?{account:{name}}:{})}
+      }
+      return [platform,label]
+    }))
+    const [states,summary]=await Promise.all([summaries,snapshotPart(()=>activity?.overview?.(),pendingStatus,accountStates?100:4000)])
+    return {platforms:Object.fromEntries(states),budget:summary?.budget??null,concurrency:summary?.concurrency??null,
+      ...(summary===pendingStatus?{usage_pending:true}:{})}
+  }
   const loadModuleCatalog=()=>moduleCatalog(store.getDocument('settings')?.value,workflow_module_status(),moduleControls.list())
-  const snapshot=async({compact=false}={})=>{
+  const profileRecords=()=>store.readSnapshot(()=>{
+    const records={}
+    for(const platform of ['main',...PLATFORMS]){
+      try{records[platform]={own:profiles.ownProfile(platform),effective:profiles.resolve(platform)}}
+      catch{records[platform]={own:null,effective:null,error:'当前平台尚未配置人设'}}
+    }
+    return records
+  })
+  const snapshot=async({compact=false,shell=false}={})=>{
     const documents={}
     for(const id of EDITABLE_DOCUMENTS){const row=store.getDocument(id);if(row)documents[id]=publicDocument(row)}
-    const persona={}
-    for(const platform of ['main',...PLATFORMS]){try{persona[platform]={own:profiles.ownProfile(platform),effective:profiles.resolve(platform)}}catch{persona[platform]={own:null,effective:null,error:'当前平台尚未配置人设'}}}
-    const platformReads=PLATFORMS.map(async platform=>{
+    const persona=profileRecords()
+    const platformReads=(shell?[]:PLATFORMS).map(async platform=>{
       const service=platforms[platform]
       const status=service?.status?await snapshotPart(()=>service.status(),{status:'error',reason:'平台状态读取未完成，请稍后刷新'}):{status:'unavailable',message:'平台服务尚未就绪'}
       return [platform,status]
     })
     const [platformsReady,tasks,modules,installation,workflowControl,workflowTools]=await Promise.all([
-      Promise.all(platformReads),snapshotPart(compact?compactActivity:ownerActivity,{tasks:[],blocks:[],available:false}),
+      Promise.all(platformReads),shell?null:snapshotPart(compact?compactActivity:ownerActivity,{tasks:[],blocks:[],available:false}),
       loadModuleCatalog(),compact?null:installationStatus(false),
-      typeof workflow_control_status==='function'?snapshotPart(workflow_control_status,null):null,
-      typeof workflow_tools==='function'?snapshotPart(workflow_tools,null):null,
+      !shell&&typeof workflow_control_status==='function'?snapshotPart(workflow_control_status,null):null,
+      !shell&&typeof workflow_tools==='function'?snapshotPart(workflow_tools,null):null,
     ])
     const platformStatus=Object.fromEntries(platformsReady)
-    const budget=tasks.budget??null,mood=store.getDocument('mood')?.value.state??null
+    const budget=tasks?.budget??null,mood=store.getDocument('mood')?.value.state??null
     let hormoneStatus=null
-    try{if(typeof hormone?.status==='function')hormoneStatus=hormone.status()}catch{hormoneStatus={available:false}}
-    return {ok:true,version:3,schema_version:3,documents,profiles:persona,updates:{...updates.status(),installation},overview:{budget,mood,hormone:hormoneStatus,money_budget:tasks.money_budget??null,platforms:platformStatus},activity:tasks,modules,
+    try{if(!shell&&typeof hormone?.status==='function')hormoneStatus=hormone.status()}catch{hormoneStatus={available:false}}
+    return {ok:true,version:3,schema_version:3,documents,profiles:persona,...(shell?{deferred:true}:{}),updates:{...updates.status(),installation},overview:{budget,mood,hormone:hormoneStatus,money_budget:tasks?.money_budget??null,platforms:platformStatus},activity:tasks,modules,
       ...(compact?{activity_details:false}:{}),
       ...(workflowControl?{workflow_control:store.readOnly?{...workflowControl,editable:false}:workflowControl}:{}),
       ...(Array.isArray(workflowTools)?{workflow_tools:workflowTools}:{}),
@@ -144,10 +185,29 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
         rounds:Object.fromEntries(['bilibili','tieba'].map(platform=>[platform,!!activity?.runOneRound&&!store.readOnly&&activity?.canRunRound?.(platform)!==false])),
         reply_learning:!!reply_learning&&!store.readOnly,dialogue_style_preview:typeof dialogue_style_preview==='function'&&!store.readOnly,workflow_trace:typeof workflow_trace==='function',
         memory:true,diary:true,update_check:true,update_install:compact?updateAllowed():installation.status!=='unavailable',persona_export:!!persona_export,tieba_diagnostics:!!tieba_diagnostics,daily_report:true,people:typeof people==='function',people_detail:typeof people_detail==='function',people_source:typeof people_source==='function',people_summary:typeof people_summarize==='function'&&!store.readOnly&&people_summary_enabled()===true,portability:!!portability,learning:{items:typeof learning_loop?.list==='function',manage:typeof learning_loop?.manage==='function'&&!store.readOnly,consolidate:typeof consolidate_learning==='function'&&!store.readOnly},
-        authentication:Object.fromEntries(PLATFORMS.map(p=>[p,!!platforms[p]?.login&&!store.readOnly])),platform_actions:{bilibili:{check_inbox:!!platforms.bilibili?.checkInbox&&!store.readOnly,reconcile_today:!!platforms.bilibili?.reconcileToday&&!store.readOnly},tieba:{atmosphere:typeof tieba_atmosphere?.list==='function',check_inbox:!!platforms.tieba?.checkInbox&&!store.readOnly,inspect_page:!!platforms.tieba?.inspectPage&&!store.readOnly,check_private:!!platforms.tieba?.checkPrivate&&!store.readOnly}}}}
+        authentication:Object.fromEntries(PLATFORMS.map(p=>[p,!!platforms[p]?.login&&!store.readOnly])),platform_actions:{bilibili:{check_inbox:!!platforms.bilibili?.checkInbox&&!store.readOnly,reconcile_today:!!platforms.bilibili?.reconcileToday&&!store.readOnly},tieba:{atmosphere:typeof tieba_atmosphere?.list==='function',check_inbox:!!platforms.tieba?.checkInbox&&!store.readOnly,inspect_page:!!platforms.tieba?.inspectPage&&!store.readOnly,check_private:!!platforms.tieba?.checkPrivate&&!store.readOnly,direct_video_upload:platforms.tieba?.directVideo===true&&!store.readOnly,open_video_browser:typeof platforms.tieba?.openVideoBrowser==='function'&&!store.readOnly}}}}
   }
   const handlers=new Map(),route=(method,path,handler)=>handlers.set(method+' '+NATIVE_ADMIN_BASE+path,handler)
-  route('GET','/snapshot',(_req,url)=>snapshot({compact:url.searchParams.get('compact')==='1'}))
+  route('GET','/snapshot',async(_req,url)=>{
+    const received=Date.now()
+    const compact=url.searchParams.get('compact')==='1',view=url.searchParams.get('view')
+    if(compact&&view==='home'){
+      const accountStates={}
+      const [shell,overview]=await Promise.all([snapshot({compact:true,shell:true}),homeOverview(accountStates)])
+      return {...shell,overview:{...shell.overview,platforms:accountStates},home_summary:overview,
+        timing:{received_at:received,service_ms:Math.max(0,Date.now()-received)}}
+    }
+    return snapshot({compact,shell:compact&&view==='shell'})
+  })
+  route('GET','/panel-part',async(_req,url)=>{
+    const name=url.searchParams.get('name')
+    if(name==='overview')return {ok:true,overview:await homeOverview()}
+    if(PLATFORMS.includes(name))return {ok:true,platform:name,state:await readPlatformStatus(name)??{status:'unavailable'}}
+    if(name==='hormone')return {ok:true,hormone:await hormone?.status?.()??null}
+    if(name==='workflow'){const control=await workflow_control_status?.();return {ok:true,workflow_control:control&&store.readOnly?{...control,editable:false}:control??null,workflow_tools:await workflow_tools?.()??[]}}
+    throw new Error('无法识别的面板数据')
+  })
+  route('GET','/profiles',()=>({ok:true,profiles:profileRecords()}))
   route('POST','/modules',async(req,url)=>{
     if(url.search)throw new Error('模块操作请通过请求内容提交')
     const body=await readBody(req);allowedKeys(body,['id','operation','expected_revision'])
@@ -218,6 +278,15 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     if(typeof dialogue_style_preview!=='function'||store.readOnly)throw unavailable('对白口吻分析尚未就绪')
     return {ok:true,...await dialogue_style_preview(body.text,{mode:body.mode,sample_count:body.sample_count})}
   })
+  route('POST','/tieba/local-ignore',async req=>{
+    const body=await readBody(req)
+    allowedKeys(body,['actor_uid','operation','expected_revision']);revision(body.expected_revision)
+    if(typeof assert_tieba_mutable!=='function')throw unavailable('本地忽略设置尚未就绪')
+    assert_tieba_mutable()
+    const {document,cancelled}=updateTiebaLocalIgnore(store,body)
+    await on_change?.({document_id:document.id,type:document.type,revision:document.revision})
+    return {ok:true,document:publicDocument(document),cancelled}
+  })
   route('GET','/tieba/blacklist',()=>({ok:true,...inspectTiebaBlacklist(store)}))
   route('POST','/tieba/blacklist',async req=>{
     const body=await readBody(req)
@@ -286,7 +355,7 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     requireModeration()
     return {ok:true,action:await tieba_moderation.execute(input)}
   })
-  route('POST','/tieba/reconcile-publication',async req=>{const body=await readBody(req);allowedKeys(body,['action_id','post_id']);if(!reconcile_publication)throw unavailable('核验发表尚未就绪');return {ok:true,...await reconcile_publication(body,ownerContext)}})
+  route('POST','/tieba/reconcile-publication',async req=>{const body=await readBody(req);allowedKeys(body,['action_id','post_id','thread_id']);if(!reconcile_publication)throw unavailable('核验发表尚未就绪');return {ok:true,...await reconcile_publication(body,ownerContext)}})
   route('POST','/tieba/diagnostics',async req=>{const body=await readBody(req);allowedKeys(body,[]);if(!tieba_diagnostics)throw unavailable('自检尚未就绪');return {ok:true,...await tieba_diagnostics.check({},ownerContext)}})
   route('POST','/activity/report',async req=>{const body=await readBody(req);allowedKeys(body,['date','platform']);return {ok:true,...nativeOwnerDailyReport(store,body,ownerContext)}})
   route('GET','/activity',async(_req,url)=>url.searchParams.get('compact')==='1'
@@ -296,7 +365,7 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     if(store.readOnly||typeof profiles.setQQMainFollow!=='function')throw unavailable('QQ 人设切换暂不可用')
     const result=profiles.setQQMainFollow(await readBody(req),ownerContext)
     if(result.changed)await on_change?.({profile_id:result.profile.id,platform:'qq',document_id:'qq',revision:result.document.revision})
-    return {ok:true,profile:result.profile,effective:result.effective,document:publicDocument(result.document),
+    return {ok:true,profiles:profileRecords(),profile:result.profile,effective:result.effective,document:publicDocument(result.document),
       message:result.effective.follow_main?'QQ 已启用主人设':'QQ 已切换到独立人设'}
   })
   route('GET','/tieba/atmosphere',async(_req,url)=>{
@@ -304,14 +373,14 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     if(!tieba_atmosphere?.list||!tieba_atmosphere?.profile)throw unavailable('吧内参考暂时无法读取')
     const bar=url.searchParams.get('bar')
     if(bar!==null){const value=tieba_atmosphere.profile({bar}),{sources,...summary}=value,samples=value.samples.slice(0,4).map(row=>({thread_id:row.thread_id,author_uid:row.author_uid,scene:row.scene,text:(()=>{let end=Math.min(240,row.text.length);if(end>0&&/[\uD800-\uDBFF]/.test(row.text[end-1])&&/[\uDC00-\uDFFF]/.test(row.text[end]??''))end--;return row.text.slice(0,end)})(),evidence_id:row.evidence_id,ref:value.sources.find(source=>source.evidence_id===row.evidence_id)?.ref??''}));return {ok:true,...summary,samples}}
-    return {ok:true,items:tieba_atmosphere.list().items.slice(0,50).map(({sources,...row})=>row)}
+    return {ok:true,...(tieba_corpus?{corpus:tieba_corpus.stats()}:{}),items:tieba_atmosphere.list().items.slice(0,50).map(({sources,...row})=>row)}
   })
   for(const id of EDITABLE_DOCUMENTS)route('POST','/documents/'+id,async(req)=>{
     const body=await readBody(req);allowedKeys(body,['expected_revision','patch']);revision(body.expected_revision)
     const old=store.getDocument(id);if(!old)throw new Error('该项设置尚未初始化')
     if(!isPlainObject(body.patch)||!Object.keys(body.patch).length)throw new Error('没有需要保存的改动')
-    if(old.type==='platform_settings'&&body.patch.enabled===true&&!nativeModuleActivationEnabled(store,old.value.platform))
-      throw new Error('请先在模块管理中安装并启用此平台')
+    if(old.type==='platform_settings'&&channelModuleIds.includes(old.value.platform)&&Object.hasOwn(body.patch,'enabled'))
+      throw new Error('请在模块管理中安装或卸载此平台')
     // Identities, account bindings and physical resources have dedicated flows.
     const protectedFields=['account_entity_id','owner_entity_id','self_profile_id','default_persona_id','platform_document_ids',
       'activity_document_id','mood_document_id','speech_document_id','learning_document_id']
@@ -329,8 +398,8 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
   for(const platform of ['main',...PLATFORMS]){
     route('POST','/profiles/'+platform,async(req)=>{
       const body=await readBody(req),result=profiles.save(platform,body,{owner_authorized:true})
-      await on_change?.({profile_id:result.profile.id,platform})
-      return {ok:true,profile:result.profile,changed:result.changed,message:result.changed?'人设已保存，下次生成生效':'人设没有变化'}
+      if(result.changed)await on_change?.({profile_id:result.profile.id,platform})
+      return {ok:true,profiles:profileRecords(),profile:result.profile,changed:result.changed,message:result.changed?'人设已保存，下次生成生效':'人设没有变化'}
     })
     route('GET','/profiles/'+platform+'/versions',()=>{
       const own=profiles.ownProfile(platform)
@@ -339,8 +408,8 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     })
     route('POST','/profiles/'+platform+'/restore',async(req)=>{
       const body=await readBody(req),result=profiles.restoreBehavior(platform,body,{owner_authorized:true})
-      await on_change?.({profile_id:result.profile.id,platform})
-      return {ok:true,profile:result.profile,changed:result.changed}
+      if(result.changed)await on_change?.({profile_id:result.profile.id,platform})
+      return {ok:true,profiles:profileRecords(),profile:result.profile,changed:result.changed}
     })
   }
   route('POST','/rounds',async(req)=>{
@@ -483,7 +552,7 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     if(platform==='qq'&&result.configuration_changed)await on_change?.({platform,document_id:'qq'})
     return {ok:true,...result}
   })
-  for(const[platform,operation,method]of [['bilibili','check-inbox','checkInbox'],['bilibili','reconcile-today','reconcileToday'],['tieba','check-inbox','checkInbox'],['tieba','inspect-page','inspectPage'],['tieba','check-private','checkPrivate']])route('POST','/platforms/'+platform+'/'+operation,async(req)=>{
+  for(const[platform,operation,method]of [['bilibili','check-inbox','checkInbox'],['bilibili','reconcile-today','reconcileToday'],['tieba','check-inbox','checkInbox'],['tieba','inspect-page','inspectPage'],['tieba','check-private','checkPrivate'],['tieba','open-video-browser','openVideoBrowser']])route('POST','/platforms/'+platform+'/'+operation,async(req)=>{
     const service=platforms[platform]?.[method];if(typeof service!=='function')throw unavailable('当前实例尚未开放这个平台操作')
     const body=await readBody(req);allowedKeys(body,[]);return {ok:true,...await service(body,{...ownerContext,local_settings:true})}
   })
@@ -525,7 +594,11 @@ export function createNativeAdminApi({store,profiles=new NativeProfileService({s
     const pathname=forcedPath??url.pathname,key=req.method+' '+pathname,handler=handlers.get(key)
     if(!handler)return send(res,[...handlers.keys()].some(k=>k.endsWith(' '+pathname))?405:404,{ok:false,error:'此接口或请求方式不受支持'})
     if(req.method!=='GET'&&store.readOnly)return send(res,403,{ok:false,error:'当前实例为只读'})
-    try{const result=await handler(req,url);send(res,200,result)}catch(error){const conflict=/版本冲突/.test(error.message)
+    try{
+      const result=await handler(req,url)
+      if(req.method==='POST')statusReads.clear()
+      send(res,200,result)
+    }catch(error){const conflict=/版本冲突/.test(error.message)
       send(res,conflict?409:error.httpStatus??400,{ok:false,error:String(error.message||'操作失败').slice(0,180),...(conflict?{conflict:true}:{})})}
   }
   return {handle,snapshot,paths:[...new Set([...handlers.keys()].map(key=>key.slice(key.indexOf(' ')+1)))]}

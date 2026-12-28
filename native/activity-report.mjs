@@ -36,6 +36,8 @@ function activitySource(row, evidence) {
 }
 function actionReport(row,threadTitles,replyLiked,replyCorrection,feedback){
  const target=parse(row.target_json),receipt=parse(row.receipt_json),meta=parse(row.metadata_json),body=clean(row.body),id=identifier(receipt.server_id),tid=actionThread(target,receipt),parent=identifier(target.post_id),floor=receipt.readback?.floor
+ const confirmedTiebaPost=row.status==='confirmed'&&['tieba.post','tieba.reply'].includes(row.kind)&&id&&
+  receipt.source==='server_receipt'&&receipt.accepted===true&&receipt.rejected!==true&&(receipt.code===undefined||receipt.code===0)
  let label=({'tieba.message':'回复私信','tieba.post':'发布主题','tieba.reply':receipt.transport==='topic_mention_reply'?'回应主楼':parent?'回复楼中楼':'普通回帖','tieba.sign':'签到','tieba.follow':'关注','bilibili.dynamic':'发布动态','bilibili.comment':'发表评论','bilibili.reply':'回复评论','bilibili.like':'点赞','bilibili.coin':'投币','bilibili.share':'分享内容','qq.send':'发送消息','qq.mute':'禁言成员','qq.unmute':'解除禁言','qq.profile':'更新自身资料'})[row.kind]??'平台操作',destination='',url=''
  if(row.kind==='tieba.message')destination='贴吧私信'
  if(row.platform==='tieba'&&row.kind!=='tieba.message'){
@@ -43,7 +45,8 @@ function actionReport(row,threadTitles,replyLiked,replyCorrection,feedback){
   const title=row.kind==='tieba.post'?clean(target.title,180):threadTitles.get(tid)
   const location=row.kind==='tieba.reply'?(receipt.transport==='topic_mention_reply'?'主楼艾特':parent?'楼中楼':Number.isSafeInteger(floor)&&floor>0?'第'+floor+'楼':'主题评论'):''
   destination=[bar?bar+'吧':'贴吧',title?'《'+title+'》':tid?'原帖':'',location].filter(Boolean).join(' · ')
-  if(tid)url='https://tieba.baidu.com/p/'+tid+(parent?'?pid='+parent:'')
+  const reply=confirmedTiebaPost&&row.kind==='tieba.reply'?id:parent
+  if(tid)url='https://tieba.baidu.com/p/'+tid+(reply?'?pid='+reply:'')
  }
  if(row.kind==='qq.mute'&&Number.isSafeInteger(target.duration_seconds)&&target.duration_seconds>0)label+=' '+Math.ceil(target.duration_seconds/60)+'分钟'
  if(row.platform==='bilibili'){
@@ -52,8 +55,11 @@ function actionReport(row,threadTitles,replyLiked,replyCorrection,feedback){
   else{const oid=identifier(target.object_id),type=String(target.object_type??'');destination=target.channel==='dm'?'B站私信':target.channel==='live'?'直播间':type==='1'?'视频'+(oid?' av'+oid:''):oid?'内容'+oid:'B站内容';if(identifier(target.parent_reply_id))destination+=' · 回复评论'+target.parent_reply_id;if(type==='1'&&oid)url='https://www.bilibili.com/video/av'+oid}
  }
  if(row.platform==='qq'){const conversation=clean(target.conversation_id,100);destination=conversation.startsWith('group:')?'QQ群 '+conversation.slice(6):conversation.startsWith('private:')?'QQ私聊 '+conversation.slice(8):'QQ会话';if(identifier(target.member_uid))destination+=' · 成员'+target.member_uid}
+ // The submission response can report visible=false for replies readable as
+ // a guest. Preserve the receipt and report unverified public visibility.
+ const visibility=confirmedTiebaPost?(receipt.visible===true?'public':'pending'):null
  const status_label=({confirmed:row.platform==='qq'?'已确认送达':'服务器已确认',queued:'等待发送',draft:'原稿待确认',leased:'准备发送',submitting:'正在提交',submitted:'已提交，等待确认',unknown:'结果未确认，不重发',blocked:'发表受限',cancelled:'已取消',failed:'发表失败'})[row.status]??'状态待核对'
- return {id:row.id,kind:row.kind,label,status:row.status,status_label,destination,url,text:body,text_preview:body.slice(0,240).toWellFormed(),text_complete:(row.body?.length??0)<=16000,text_truncated:body.length>240,original_chars:row.body?.length??0,detail:clean(meta.last_detail,500),...(typeof replyLiked==='boolean'?{learned_by_owner:replyLiked}:{}),...(replyCorrection!==undefined?{correction_by_owner:replyCorrection}:{}),...(feedback?{reply_feedback:feedback}:{})}
+ return {id:row.id,kind:row.kind,label,status:row.status,status_label,...(visibility?{visibility}:{}),destination,url,text:body,text_preview:body.slice(0,240).toWellFormed(),text_complete:(row.body?.length??0)<=16000,text_truncated:body.length>240,original_chars:row.body?.length??0,detail:clean(meta.last_detail,500),...(typeof replyLiked==='boolean'?{learned_by_owner:replyLiked}:{}),...(replyCorrection!==undefined?{correction_by_owner:replyCorrection}:{}),...(feedback?{reply_feedback:feedback}:{})}
 }
 /** Store small facts from already-returned native tools, without raw args or responses. */
 export function recordNativeTaskToolResult(store,{batch_id,call_id,name,args,value,is_error=false,step,at=Date.now()}={}){
@@ -77,12 +83,31 @@ export function recordNativeTaskToolResult(store,{batch_id,call_id,name,args,val
  if(!outcome)return
  store.appendJournalEvent({event_key:'task-result:'+hash(batch_id+'\0'+call_id),event_type:'log',platform:outcome.platform??'system',direction:'internal',status:is_error?'failed':'recorded',visibility:'owner',text:'',source_at:at,source_type:'native_task_result',metadata:{subtype:'task_tool_result',batch_id,tool:name,...(Number.isSafeInteger(step)?{step}:{}),outcome}})
 }
+// With a large history SQLite can prefer all platform/status or source_type
+// rows over the much smaller batch, topic and time ranges. Older read-only
+// backups can lack any of these optional indexes.
+function reportIndexes(db){
+ const indexes=new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name IN ('idx_action_batch_platform','idx_activity_report_topic','idx_tieba_thread_read_time')").all().map(row=>row.name))
+ return name=>indexes.has(name)?' INDEXED BY '+name:''
+}
+function legacyThreadReads(db,index,rows,events){
+ if(!rows.some(row=>row.platform==='tieba')||!events.some(e=>e.meta.subtype==='browse_item_reserved')||!events.some(e=>e.meta.event_name==='activity.started'))return []
+ const earliest=Math.min(...rows.map(r=>r.created_at))
+ const history=index('idx_tieba_thread_read_time')
+ const range=" FROM journal_events"+history+" WHERE source_type='native_tieba' AND json_extract(metadata_json,'$.subtype')='thread_read' AND recorded_at>=? ORDER BY recorded_at DESC"
+ // Over the existing cap the report must not infer any reads. Check the
+ // index first so that an old task never pulls 5,001 unused JSON payloads.
+ if(history&&db.prepare('SELECT 1'+range+' LIMIT 1 OFFSET 5000').get(earliest))return null
+ const reads=db.prepare("SELECT recorded_at,json_extract(metadata_json,'$.thread_id') thread_id"+range+' LIMIT 5001').all(earliest)
+ return reads.length<=5000?reads:null
+}
 export function ownerActivityReports(store,status,{limit=120,reply_learning}={}){
  if(!(store instanceof NativeStore))throw Error('任务详情必须来自本机原生存储')
  const selected=recentTasks(status,limit),ids=selected.map(x=>x.id)
  if(!ids.length)return {...status,tasks:[],total_tasks:status.total_tasks??status.tasks?.length??0}
  const rows=store.db.prepare('SELECT id,platform,kind,status,target_json,CAST(body AS BLOB) AS raw_body,body_digest,metadata_json,created_at,updated_at,source_evidence_id FROM actions WHERE id IN ('+placeholders(ids.length)+')').all(...ids),byId=new Map(rows.map(r=>[r.id,{...r,body:Buffer.from(r.raw_body).toString('utf8'),meta:parse(r.metadata_json),target:parse(r.target_json)}])),batches=[...new Set(rows.map(r=>parse(r.metadata_json).batch_id).filter(Boolean))],linked=[...new Set(rows.filter(r=>parse(r.metadata_json).execution==='publication').map(r=>parse(r.target_json).action_id).filter(Boolean))]
- const unresolvedBatches=new Set(batches.length?store.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.batch_id') batch_id FROM actions "+
+ const index=reportIndexes(store.db)
+ const unresolvedBatches=new Set(batches.length?store.db.prepare("SELECT DISTINCT json_extract(metadata_json,'$.batch_id') batch_id FROM actions"+index('idx_action_batch_platform')+" "+
    "WHERE kind='activity.incoming' AND platform IN ('tieba','bilibili') AND status='unknown' AND json_extract(metadata_json,'$.execution')='model' "+
    "AND json_extract(metadata_json,'$.workflow_outcome')='incoming_unresolved' AND json_extract(metadata_json,'$.batch_id') IN ("+
    placeholders(batches.length)+')').all(...batches).map(row=>row.batch_id):[])
@@ -112,21 +137,22 @@ export function ownerActivityReports(store,status,{limit=120,reply_learning}={})
  const threadTitles=new Map()
  if(threadIds.length){
   const threadId="COALESCE(json_extract(receipt_json,'$.thread_id'),json_extract(receipt_json,'$.readback.thread_id'))"
-  const posts=store.db.prepare("SELECT "+threadId+" thread_id,json_extract(target_json,'$.title') title FROM actions WHERE platform='tieba' AND kind='tieba.post' AND status='confirmed' AND "+threadId+" IN ("+placeholders(threadIds.length)+") ORDER BY confirmed_at DESC").all(...threadIds)
+  const posts=store.db.prepare("SELECT "+threadId+" thread_id,json_extract(target_json,'$.title') title FROM actions"+index('idx_activity_report_topic')+" WHERE platform='tieba' AND kind='tieba.post' AND status='confirmed' AND "+threadId+" IN ("+placeholders(threadIds.length)+") ORDER BY confirmed_at DESC").all(...threadIds)
   for(const post of posts){
    const title=clean(post.title,180)
    if(title&&!threadTitles.has(post.thread_id))threadTitles.set(post.thread_id,title)
   }
  }
  const events=batches.length?store.db.prepare("SELECT metadata_json,source_at,recorded_at FROM journal_events WHERE json_extract(metadata_json,'$.batch_id') IN ("+placeholders(batches.length)+") OR json_extract(metadata_json,'$.round_id') IN ("+placeholders(batches.length)+')').all(...batches,...batches).map(r=>({...r,meta:parse(r.metadata_json)})):[]
- const earliest=Math.min(...rows.map(r=>r.created_at)),legacyReads=store.db.prepare("SELECT platform,metadata_json,recorded_at FROM journal_events WHERE source_type='native_tieba' AND json_extract(metadata_json,'$.subtype')='thread_read' AND recorded_at>=? ORDER BY recorded_at DESC LIMIT 5001").all(earliest).map(r=>({...r,meta:parse(r.metadata_json)}))
+ const legacyReads=legacyThreadReads(store.db,index,rows,events)
  const tasks=selected.map(task=>{
   const row=byId.get(task.id);if(!row)return task
   const batch=row.meta.batch_id,group=events.filter(e=>(e.meta.batch_id??e.meta.round_id)===batch),attempts=new Set(group.filter(e=>e.meta.subtype==='browse_item_reserved').map(e=>e.meta.resource_id)),direct=group.filter(e=>e.meta.subtype==='task_tool_result').map(e=>e.meta.outcome),reads=new Set(direct.filter(x=>x.kind==='read').flatMap(x=>x.resource_ids??[])),started=group.filter(e=>e.meta.event_name==='activity.started').map(e=>e.source_at??e.recorded_at),start=started.length?Math.min(...started):null,end=row.meta.completed_at??Number.MAX_SAFE_INTEGER
   const incomingUnresolved=row.kind==='activity.incoming'&&row.meta.execution==='model'&&unresolvedBatches.has(batch)
-  if(task.platform==='tieba'&&start!==null&&attempts.size&&legacyReads.length<=5000)for(const r of legacyReads)if(r.recorded_at>=start&&r.recorded_at<=end&&attempts.has(r.meta.thread_id))reads.add(r.meta.thread_id)
+  const legacyKnown=task.platform==='tieba'&&start!==null&&attempts.size>0&&legacyReads!==null
+  if(legacyKnown)for(const r of legacyReads)if(r.recorded_at>=start&&r.recorded_at<=end&&attempts.has(r.thread_id))reads.add(r.thread_id)
   const related=actions.filter(a=>row.meta.execution==='publication'?a.id===row.target.action_id:parse(a.metadata_json).prepared_in?.round_id===batch).filter(a=>row.meta.execution!=='publication'||a.body_digest===row.body_digest),reports=related.slice(0,24).map(action=>actionReport(action,threadTitles,likedReplies?.get(action.id),correctedReplies?.get(action.id),feedback.get(action.id))),comments=related.filter(isComment),confirmed=related.filter(a=>a.status==='confirmed').length,pending=related.filter(a=>['queued','leased','submitting','submitted'].includes(a.status)).length,uncertain=related.filter(a=>a.status==='unknown').length
-  const readKnown=direct.some(x=>x.kind==='read'&&x.operation!=='video')||task.platform==='tieba'&&start!==null&&attempts.size>0&&legacyReads.length<=5000
+  const readKnown=direct.some(x=>x.kind==='read'&&x.operation!=='video')||legacyKnown
   const peers=batch?rows.filter(r=>parse(r.metadata_json).batch_id===batch&&parse(r.metadata_json).execution==='model').length:0
   const commentSamples=direct.reduce((n,x)=>n+(x.comment_samples??0),0)
   const notes=[...new Set(direct.filter(x=>x.kind!=='read').map(x=>x.label))].slice(0,8)

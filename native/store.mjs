@@ -263,6 +263,113 @@ const journalRow = row => row ? { id: row.id, event_key: row.event_key, event_ty
 const OPEN_NATIVE_STORES=new Map()
 export function countOpenNativeStores(file){return OPEN_NATIVE_STORES.get(file)?.size??0}
 export function hasOpenNativeStore(file){return countOpenNativeStores(file)>0}
+export const NATIVE_QUERY_INDEX_DDL = `
+      CREATE INDEX IF NOT EXISTS idx_cache_tieba_locations ON cache_entries(created_at DESC,key)
+        WHERE kind IN ('tieba.location.post','tieba.location.sub');
+      CREATE INDEX IF NOT EXISTS idx_cache_tieba_images ON cache_entries(created_at DESC,key)
+        WHERE kind='tieba.image';
+      CREATE INDEX IF NOT EXISTS idx_activity_recent ON actions(updated_at DESC,created_at,id)
+        WHERE kind IN ('activity.explore','activity.incoming','activity.chat','activity.maintenance');
+      CREATE INDEX IF NOT EXISTS idx_activity_status ON actions(status,platform,created_at,id)
+        WHERE kind IN ('activity.explore','activity.incoming','activity.chat','activity.maintenance');
+      CREATE INDEX IF NOT EXISTS idx_publication_recovery ON actions(status,json_extract(target_json,'$.action_id'),created_at,id)
+        WHERE kind='activity.incoming' AND json_extract(metadata_json,'$.execution')='publication';
+      CREATE INDEX IF NOT EXISTS idx_publication_action_id ON actions(json_extract(target_json,'$.action_id'),created_at,id)
+        WHERE json_type(target_json,'$.action_id')='text' AND json_extract(metadata_json,'$.execution')='publication';
+      CREATE INDEX IF NOT EXISTS idx_tieba_sign_bar ON actions(json_extract(target_json,'$.bar'),created_at,id)
+        WHERE platform='tieba' AND kind='tieba.sign';
+      CREATE INDEX IF NOT EXISTS idx_live_action_status ON actions(status,not_before,kind)
+        WHERE status IN ('leased','running','queued');
+      CREATE INDEX IF NOT EXISTS idx_activity_model_completed ON actions(platform,json_extract(metadata_json,'$.completed_at'))
+        WHERE json_extract(metadata_json,'$.record_type')='activity_task'
+          AND json_extract(metadata_json,'$.execution')='model' AND json_extract(metadata_json,'$.model_started')=1
+          AND json_extract(metadata_json,'$.completed_at') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_explore_platform_recent ON actions(platform,updated_at DESC)
+        WHERE kind='activity.explore';
+      CREATE INDEX IF NOT EXISTS idx_tieba_incoming_evidence ON actions(source_evidence_id)
+        WHERE platform='tieba' AND kind='activity.incoming';
+      CREATE INDEX IF NOT EXISTS idx_tieba_incoming_message ON actions(json_extract(target_json,'$.thread_id'),json_extract(target_json,'$.source_message_id'))
+        WHERE platform='tieba' AND kind='activity.incoming' AND json_extract(metadata_json,'$.execution')='model';
+      CREATE INDEX IF NOT EXISTS idx_tieba_reply_thread ON actions(json_extract(target_json,'$.thread_id'),json_extract(target_json,'$.post_id'))
+        WHERE platform='tieba' AND kind='tieba.reply';
+      CREATE INDEX IF NOT EXISTS idx_tieba_reply_receipt ON actions(json_extract(receipt_json,'$.server_id'))
+        WHERE platform='tieba' AND kind='tieba.reply' AND status='confirmed';
+      CREATE INDEX IF NOT EXISTS idx_activity_report_topic ON actions(
+        coalesce(json_extract(receipt_json,'$.thread_id'),json_extract(receipt_json,'$.readback.thread_id')),confirmed_at DESC)
+        WHERE platform='tieba' AND kind='tieba.post' AND status='confirmed';
+      CREATE INDEX IF NOT EXISTS idx_tieba_encrypted_thread ON actions(json_extract(receipt_json,'$.thread_id'))
+        WHERE platform='tieba' AND kind='tieba.post' AND status='confirmed' AND json_extract(target_json,'$.encrypt_replies')=1;
+      CREATE INDEX IF NOT EXISTS idx_tieba_public_recent ON actions(platform,status,
+        coalesce(json_extract(receipt_json,'$.readback.source_at'),confirmed_at) DESC,confirmed_at DESC,id DESC)
+        WHERE platform='tieba' AND kind IN ('tieba.post','tieba.reply') AND status='confirmed';
+      CREATE INDEX IF NOT EXISTS idx_tieba_public_recipient ON actions(platform,status,
+        coalesce(nullif(json_extract(receipt_json,'$.reply_uid'),''),nullif(json_extract(receipt_json,'$.readback.reply_uid'),''),
+          json_extract(receipt_json,'$.readback.mention_uid')),
+        coalesce(json_extract(receipt_json,'$.readback.source_at'),confirmed_at) DESC,confirmed_at DESC,id DESC)
+        WHERE platform='tieba' AND kind IN ('tieba.post','tieba.reply') AND status='confirmed';
+      CREATE INDEX IF NOT EXISTS idx_tieba_public_peer_evidence ON evidence(actor_uid,source_at DESC)
+        WHERE platform='tieba' AND direction='in' AND source_type='user' AND visibility='public';
+      CREATE INDEX IF NOT EXISTS idx_action_prepared_round ON actions(json_extract(metadata_json,'$.prepared_in.round_id'))
+        WHERE json_extract(metadata_json,'$.prepared_in.round_id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_action_batch_platform ON actions(json_extract(metadata_json,'$.batch_id'),platform)
+        WHERE json_extract(metadata_json,'$.batch_id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_action_source_platform ON actions(source_evidence_id,platform)
+        WHERE source_evidence_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_action_receipt_platform ON actions(json_extract(receipt_json,'$.server_id'),platform)
+        WHERE json_extract(receipt_json,'$.server_id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_action_confirmed_recent ON actions(platform,updated_at DESC)
+        WHERE status='confirmed' AND updated_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_qq_turn_recent ON actions(platform,kind,created_at DESC)
+        WHERE platform='qq' AND kind='qq.turn';
+      CREATE INDEX IF NOT EXISTS idx_people_tasks ON actions(json_extract(target_json,'$.entity_id'),created_at DESC)
+        WHERE platform='qq' AND kind='activity.maintenance' AND json_extract(target_json,'$.maintenance_kind')='people';
+      CREATE INDEX IF NOT EXISTS idx_people_confirmed_time ON actions(confirmed_at DESC,id) WHERE status='confirmed';
+      CREATE INDEX IF NOT EXISTS idx_people_inbound_time ON evidence(recorded_at DESC,platform,actor_uid,actor_entity_id)
+        WHERE direction='in' AND source_type='user';
+      CREATE INDEX IF NOT EXISTS idx_people_inbound_entity ON evidence(actor_entity_id,source_at DESC,recorded_at DESC,id)
+        WHERE direction='in' AND source_type='user' AND visibility<>'secret';
+      CREATE INDEX IF NOT EXISTS idx_people_inbound_actor ON evidence(platform,actor_uid,source_at DESC,recorded_at DESC,id)
+        WHERE direction='in' AND source_type='user' AND visibility<>'secret';
+      CREATE INDEX IF NOT EXISTS idx_people_inbound_message ON evidence(platform,conversation_id,source_message_id,actor_uid)
+        WHERE direction='in' AND source_type='user';
+      CREATE INDEX IF NOT EXISTS idx_people_outbound_receipts ON evidence(platform,direction,conversation_id,source_at DESC,source_message_id,receipt_json,id,kind,visibility)
+        WHERE direction='out' AND kind<>'receipt' AND visibility<>'secret';
+      CREATE INDEX IF NOT EXISTS idx_model_reservation_day ON actions(json_extract(metadata_json,'$.day'))
+        WHERE kind='model.reservation';
+      CREATE INDEX IF NOT EXISTS idx_model_reservation_live ON actions(status)
+        WHERE kind='model.reservation' AND status IN ('reserved','running');
+      CREATE INDEX IF NOT EXISTS idx_maintenance_status ON actions(status,json_extract(target_json,'$.maintenance_kind'))
+        WHERE kind='activity.maintenance';
+      CREATE INDEX IF NOT EXISTS idx_model_money_day ON actions(json_extract(metadata_json,'$.day'))
+        WHERE kind='model.money';
+      CREATE INDEX IF NOT EXISTS idx_journal_source ON journal_events(source_type);
+      DROP INDEX IF EXISTS idx_budget_override_source;
+      CREATE INDEX IF NOT EXISTS idx_tieba_evolution_time ON journal_events(platform,recorded_at)
+        WHERE platform='tieba' AND json_extract(metadata_json,'$.subtype') IN ('tieba_evolution_control','tieba_evolution_state');
+      CREATE INDEX IF NOT EXISTS idx_tieba_thread_read_time ON journal_events(recorded_at DESC)
+        WHERE source_type='native_tieba' AND json_extract(metadata_json,'$.subtype')='thread_read';
+      CREATE INDEX IF NOT EXISTS idx_tieba_daily_counter_day ON journal_events(json_extract(metadata_json,'$.day'))
+        WHERE platform='tieba' AND json_extract(metadata_json,'$.subtype')='tieba_daily_counters';
+      CREATE INDEX IF NOT EXISTS idx_tieba_image_upload_history ON journal_events(json_extract(metadata_json,'$.asset_id'),source_at DESC)
+        WHERE platform='tieba' AND json_extract(metadata_json,'$.subtype')='image_upload_attempt';
+      CREATE INDEX IF NOT EXISTS idx_activity_report_batch ON journal_events(json_extract(metadata_json,'$.batch_id'))
+        WHERE json_extract(metadata_json,'$.batch_id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_activity_report_round ON journal_events(json_extract(metadata_json,'$.round_id'))
+        WHERE json_extract(metadata_json,'$.round_id') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_activity_manual_request ON journal_events(json_extract(metadata_json,'$.task_id'))
+        WHERE source_type='native_activity' AND json_extract(metadata_json,'$.event_name')='activity.requested_manually';
+      CREATE INDEX IF NOT EXISTS idx_learning_review_batches ON journal_events(source_at DESC)
+        WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch';
+      CREATE INDEX IF NOT EXISTS idx_learning_observation_time ON journal_events(source_at DESC)
+        WHERE source_type='native_learning' AND json_extract(metadata_json,'$.subtype')='learning_observation';
+      CREATE INDEX IF NOT EXISTS idx_people_native_incoming ON journal_events(event_type,id)
+        WHERE event_type='interaction' AND direction='in' AND source_type GLOB 'native_*';
+      CREATE INDEX IF NOT EXISTS idx_people_import_journal ON journal_events(id)
+        WHERE json_extract(metadata_json,'$.statistics_origin') IN ('imported_interaction','imported_evidence');
+      CREATE INDEX IF NOT EXISTS idx_people_evidence ON evidence(id)
+        WHERE direction IN ('in','out') OR kind='receipt';
+    `
+
 export class NativeStore {
   constructor(options = {}) {
     fields(options, ['file','create','readOnly','now','busyTimeoutMs'])
@@ -319,48 +426,7 @@ export class NativeStore {
   ensureActivityQueryIndexes() {
     this._write()
     // Optional indexes can also be added after restoring an older native backup.
-    this.transaction(() => this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_activity_recent ON actions(updated_at DESC,created_at,id)
-        WHERE kind IN ('activity.explore','activity.incoming','activity.chat','activity.maintenance');
-      CREATE INDEX IF NOT EXISTS idx_activity_status ON actions(status,platform,created_at,id)
-        WHERE kind IN ('activity.explore','activity.incoming','activity.chat','activity.maintenance');
-      CREATE INDEX IF NOT EXISTS idx_explore_platform_recent ON actions(platform,updated_at DESC)
-        WHERE kind='activity.explore';
-      CREATE INDEX IF NOT EXISTS idx_tieba_incoming_evidence ON actions(source_evidence_id)
-        WHERE platform='tieba' AND kind='activity.incoming';
-      CREATE INDEX IF NOT EXISTS idx_tieba_public_peer_evidence ON evidence(actor_uid,source_at DESC)
-        WHERE platform='tieba' AND direction='in' AND source_type='user' AND visibility='public';
-      CREATE INDEX IF NOT EXISTS idx_action_prepared_round ON actions(json_extract(metadata_json,'$.prepared_in.round_id'))
-        WHERE json_extract(metadata_json,'$.prepared_in.round_id') IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_model_reservation_day ON actions(json_extract(metadata_json,'$.day'))
-        WHERE kind='model.reservation';
-      CREATE INDEX IF NOT EXISTS idx_model_money_day ON actions(json_extract(metadata_json,'$.day'))
-        WHERE kind='model.money';
-      CREATE INDEX IF NOT EXISTS idx_journal_source ON journal_events(source_type);
-      DROP INDEX IF EXISTS idx_budget_override_source;
-      CREATE INDEX IF NOT EXISTS idx_tieba_thread_read_time ON journal_events(recorded_at DESC)
-        WHERE source_type='native_tieba' AND json_extract(metadata_json,'$.subtype')='thread_read';
-      CREATE INDEX IF NOT EXISTS idx_tieba_daily_counter_day ON journal_events(json_extract(metadata_json,'$.day'))
-        WHERE platform='tieba' AND json_extract(metadata_json,'$.subtype')='tieba_daily_counters';
-      CREATE INDEX IF NOT EXISTS idx_tieba_image_upload_history ON journal_events(json_extract(metadata_json,'$.asset_id'),source_at DESC)
-        WHERE platform='tieba' AND json_extract(metadata_json,'$.subtype')='image_upload_attempt';
-      CREATE INDEX IF NOT EXISTS idx_activity_report_batch ON journal_events(json_extract(metadata_json,'$.batch_id'))
-        WHERE json_extract(metadata_json,'$.batch_id') IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_activity_report_round ON journal_events(json_extract(metadata_json,'$.round_id'))
-        WHERE json_extract(metadata_json,'$.round_id') IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_activity_manual_request ON journal_events(json_extract(metadata_json,'$.task_id'))
-        WHERE source_type='native_activity' AND json_extract(metadata_json,'$.event_name')='activity.requested_manually';
-      CREATE INDEX IF NOT EXISTS idx_learning_review_batches ON journal_events(source_at DESC)
-        WHERE source_type='native_learning_loop' AND json_extract(metadata_json,'$.subtype')='review_batch';
-      CREATE INDEX IF NOT EXISTS idx_learning_observation_time ON journal_events(source_at DESC)
-        WHERE source_type='native_learning' AND json_extract(metadata_json,'$.subtype')='learning_observation';
-      CREATE INDEX IF NOT EXISTS idx_people_native_incoming ON journal_events(event_type,id)
-        WHERE event_type='interaction' AND direction='in' AND source_type GLOB 'native_*';
-      CREATE INDEX IF NOT EXISTS idx_people_import_journal ON journal_events(id)
-        WHERE json_extract(metadata_json,'$.statistics_origin') IN ('imported_interaction','imported_evidence');
-      CREATE INDEX IF NOT EXISTS idx_people_evidence ON evidence(id)
-        WHERE direction IN ('in','out') OR kind='receipt';
-    `))
+    this.transaction(() => this.db.exec(NATIVE_QUERY_INDEX_DDL))
   }
   close() { if (this.closed) return; if (this._depth) throw new Error('事务执行中不能关闭NativeStore'); this.db.close(); this.closed = true;const handles=OPEN_NATIVE_STORES.get(this.file);handles?.delete(this);if(!handles?.size)OPEN_NATIVE_STORES.delete(this.file) }
 

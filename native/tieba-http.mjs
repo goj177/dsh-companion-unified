@@ -20,6 +20,7 @@
 import {createHash} from 'node:crypto'
 import {renderTiebaContentParts,renderTiebaReadText} from './tieba-content.mjs'
 export const TIEBA_HOST='https://tieba.baidu.com',TIEBA_APP='https://tiebac.baidu.com'
+export const tiebaLoggedIn=value=>value===true||value===1||value==='1'
 export const TIEBA_UA='Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 export class TiebaError extends Error{constructor(message,code='unavailable',details={}){super(message);this.name='TiebaError';this.code=code;Object.assign(this,details)}}
 export function tiebaId(value,{zero=false}={}){if(typeof value==='number'){if(!Number.isSafeInteger(value))throw new TiebaError('平台坐标必须保持完整数字字符串','invalid_target');value=String(value)}if(typeof value!=='string'||!/^\d{1,100}$/.test(value)||!zero&&/^0+$/.test(value))throw new TiebaError('平台坐标必须保持完整非零数字字符串','invalid_target');return value}
@@ -49,7 +50,7 @@ export function parsePcBar(data,bar,{includeOwnerUids=false}={}){
 }
 export function parseTiebaForumRole(data,bar,account_uid,checked_at){
   const {user,forum}=data.data??data
-  if(!account_uid||String(user?.id??'')!==account_uid||String(user.is_login)!=='1'||forum?.name!==bar)return null
+  if(!account_uid||String(user?.id??'')!==account_uid||!tiebaLoggedIn(user?.is_login)||forum?.name!==bar)return null
   const manager=String(user.is_manager),staff=String(user.is_bawu)
   const listed=Array.isArray(forum.managers)&&forum.managers.some(entry=>String(entry?.id??'')===account_uid)
   if(manager==='2'&&staff==='1'&&!listed)return {bar,account_uid,role:'assistant_moderator',checked_at,source:'tieba_official_forum'}
@@ -124,6 +125,32 @@ function postPageIdentity(fields){
   const forum_name=/^[1-9]\d*$/.test(forum_id)&&(!thread_forum_id||thread_forum_id==='0'||thread_forum_id===forum_id)?label(forum,2):''
   return {forum_id,thread_id,forum_name,thread_title:label(thread,3)}
 }
+/** PbPage/DataRes.thread (8) contains ThreadInfo.video_info (79).
+ * The first-party PC player reads VideoInfo.video_url. The protobuf field
+ * definitions come from the tbclient.protobuf schema linked above. A signed
+ * media locator is evidence only: do not return or request the raw URL. */
+function postVideoIdentity(fields){
+  const threads=fields.filter(row=>row.field===8)
+  if(threads.length!==1||threads[0].wire!==2)return undefined
+  try{
+    const videos=pbFields(threads[0].bytes).filter(row=>row.field===79)
+    if(videos.length!==1||videos[0].wire!==2||videos[0].bytes.length>16384)return undefined
+    const video=pbFields(videos[0].bytes)
+    const field=(number,wire)=>{
+      const values=video.filter(row=>row.field===number)
+      return values.length===1&&values[0].wire===wire?values[0]:undefined
+    }
+    const digest=field(1,2)?.bytes,locator=field(2,2)?.bytes
+    if(digest?.length!==32||!locator?.length||locator.length>4096)return undefined
+    const md5=utf8(digest).toLowerCase(),url=utf8(locator)
+    if(!/^[a-f0-9]{32}$/.test(md5)||!/^https?:\/\//.test(url)||/[\x00-\x20\x7f\\]|%(?:00|0a|0d)/i.test(url))return undefined
+    const media=new URL(url)
+    if(media.hostname!=='tb-video.bdstatic.com'||media.username||media.password||media.port||media.hash||!/\/[^/]+\.(?:mp4|m3u8)$/i.test(media.pathname))return undefined
+    const duration=field(3,0)?.value,width=field(4,0)?.value,height=field(5,0)?.value
+    if(!duration||duration>0xffffffffn||!width||width>32768n||!height||height>32768n)return undefined
+    return {md5,duration_seconds:Number(duration),width:Number(width),height:Number(height)}
+  }catch{return undefined}
+}
 export function parsePostIdentity(bytes){
   const top=pbFields(bytes),data=top.find(row=>row.field===2)?.bytes,error=top.find(row=>row.field===1)?.bytes
   if(!data||error&&pbFields(error).some(row=>row.field===1&&row.value!==undefined&&row.value!==0n))return {}
@@ -143,7 +170,8 @@ export function parsePostPage(bytes){
     if(author.uid)users.set(author.uid,author)
   }
   const posts=parsePagePosts(bytes).map(post=>users.has(post.author_uid)?{...post,author:users.get(post.author_uid)}:post)
-  return {posts,...postPageIdentity(fields),page:{current_page,total_page,total_count:number(4)},response_sha256:createHash('sha256').update(bytes).digest('hex')}
+  const video=postVideoIdentity(fields)
+  return {posts,...postPageIdentity(fields),...(video?{video_media:video}:{}),page:{current_page,total_page,total_count:number(4)},response_sha256:createHash('sha256').update(bytes).digest('hex')}
 }
 export function parseSubPosts(bytes){const rows=[];for(const top of pbFields(bytes))if(top.field===2&&top.bytes)for(const p of pbFields(top.bytes))if(p.field===4&&p.bytes){const row={sub_reply_id:'',floor:0,likes:0,source_time:0,text:'',author:{uid:'',name:'',name_show:'',portrait:''}},parts=[];for(const f of pbFields(p.bytes)){if(f.value!==undefined){if(f.field===1)row.sub_reply_id=f.value.toString();else if(f.field===3)row.source_time=small(f.value);else if(f.field===6)row.floor=small(f.value)}else if(f.field===2&&f.bytes){parts.push(f.bytes);const content=pbFields(f.bytes),type=content.find(part=>part.field===1)?.value,uid=content.find(part=>part.field===15)?.value;if(type===4n&&uid)row.mention_uids=[...(row.mention_uids??[]),uid.toString()]}else if(f.field===7&&f.bytes)row.author=pbUser(f.bytes);else if(f.field===9&&f.bytes)for(const a of pbFields(f.bytes))if(a.field===1&&a.value!==undefined)row.likes=small(a.value)}if(row.sub_reply_id)rows.push({...row,...parseTiebaContent(parts)})}return rows}
 export function parseSubPage(bytes){

@@ -7,8 +7,8 @@ const MAX_ANALYSIS_CHARS = 32000
 const PLATFORM_LABELS = Object.freeze({ qq: 'QQ', tieba: '贴吧', bilibili: 'B站' })
 const ASSENT_OPENER = 'chat-assent-opener'
 const RHETORICAL_OPENER = 'chat-rhetorical-opener'
-const RUNNING_JOKE = 'chat-fish-debt-joke'
-const FISH_DEBT_JOKE = /(?:鱼干[^\0。！？\n]{0,12}(?:先拿来|拿来|挂账|抵账|结清)|(?:欠|补|交|投|还|赊)[^\0。！？\n]{0,8}鱼干|四根[^\0。！？\n]{0,8}(?:照挂|拿来|没见|鱼干)|(?:账照挂|挂账本|账本(?:我说了算|上继续挂)))/u
+const RUNNING_JOKE = 'chat-debt-joke'
+const DEBT_JOKE = /(?:账照挂|挂账本|账本(?:我说了算|上继续挂)|(?:欠账|赊账|挂账).{0,8}(?:先还|还清|结清))/u
 
 function settingsOf(value) {
   const input = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -48,7 +48,7 @@ const CHAT_CADENCE = [
   ['chat-concession-tail','另接承接词的两拍句式',/[^\0\s。！？!?；;\n][^\0。！？!?；;\n]*[。！？!?；;\n]\s*(?:行(?:吧|了|行行)?|好吧|好好好)[，,]\s*[^\0\s。！？!?；;\n]/gu],
   ['chat-imperative-rebuttal','先后指令式回怼',/你[^。！？\n]{0,15}先[^。！？\n]{1,30}再|先[^。！？\n]{1,25}(?:再来|再开口|再说话|再来聊)/gu],
   ['chat-meta-ai','拿机器身份接话',/(?:人机感|省电模式|CPU|词库|复读机|人机鉴定)/giu],
-  [RUNNING_JOKE,'翻旧账和催鱼干的梗',FISH_DEBT_JOKE],
+  [RUNNING_JOKE,'重复的催账玩笑',DEBT_JOKE],
 ]
 
 function rhetoricalOpener(masked) {
@@ -90,9 +90,9 @@ export function repeatsTiebaReply(body, currentMessage, previousReplies) {
   const wording=normalize(draft)
   const asksToRepeat=/(?:再说一遍|再讲一遍|重复一遍|复述|原话是什么)/u.test(incoming)
   if(wording.length>=10&&!asksToRepeat&&previous.some(text=>normalize(text)===wording))return true
-  const mentionsJoke=/(?:鱼干|账本|记[账帐]|催[账帐]|(?:欠|结|还|赖|赊)[账帐]|(?:欠|还|挂|少|给|交)[^。！？\n]{0,8}四根|四根[^。！？\n]{0,8}(?:欠|还|挂|少|给|交))/u.test(incoming)
+  const mentionsJoke=/(?:账本|记[账帐]|催[账帐]|(?:欠|结|还|赖|赊)[账帐])/u.test(incoming)
   const criticizesRepetition=/(?:复读|口头禅|词穷|翻来覆去|老说|只会说)/u.test(incoming)
-  return (!mentionsJoke||criticizesRepetition)&&FISH_DEBT_JOKE.test(draft)&&previous.filter(text=>FISH_DEBT_JOKE.test(text)).length>=2
+  return (!mentionsJoke||criticizesRepetition)&&DEBT_JOKE.test(draft)&&previous.filter(text=>DEBT_JOKE.test(text)).length>=2
 }
 
 /** Protect spans without deleting them or joining unrelated sentences. */

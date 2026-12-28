@@ -15,7 +15,7 @@ const owner={platform:'harness',owner_authorized:true,include_secret:false,visib
 const requireOwner=context=>{if(context?.owner_authorized!==true||context.platform!=='harness'||context.visibility==='public')throw Error('人物总结仅限主人本机设置')}
 const clip=(value,max)=>{const text=redactText(String(value??'')).replace(/\0/g,' ');let end=Math.min(text.length,max);if(end>0&&/[\uD800-\uDBFF]/.test(text[end-1])&&/[\uDC00-\uDFFF]/.test(text[end]??''))end--;return text.slice(0,end)}
 const active=new Set(['queued','leased','running'])
-const narratesAsCompanion=text=>/(?:我|本鱼|本鲸)/u.test(text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|\x60[^\x60]*\x60/gu,''))
+const narratesAsCompanion=text=>/(?:我|本人)/u.test(text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|\x60[^\x60]*\x60/gu,''))
 export class NativePeopleSummary{
  constructor({store,people,profiles,activity,read_source,now=store?.now,issue_task,background_capability}={}){
   if(!(store instanceof NativeStore)||!(people instanceof NativePeople)||people.store!==store||typeof read_source!=='function'||typeof now!=='function'||issue_task!==undefined&&typeof issue_task!=='function'||background_capability===null||background_capability!==undefined&&!['object','symbol'].includes(typeof background_capability))throw Error('人物总结需要同库熟人服务、来源读取与宿主能力')
@@ -41,7 +41,7 @@ export class NativePeopleSummary{
   const fingerprint=hash({version:2,entity:person,profile_hash,records})
   return{found:true,person,records,profile_hash,fingerprint}
  }
- _latest(entity_id){const row=this.store.db.prepare("SELECT id,source_at,metadata_json FROM journal_events WHERE source_type='native_people_summary' AND event_type='learning' AND visibility='owner' AND entity_id=? AND json_extract(metadata_json,'$.subtype')='people_summary' AND json_extract(metadata_json,'$.model_generated')=1 ORDER BY rowid DESC LIMIT 1").get(entity_id);return row?{...row,metadata:parse(row.metadata_json)}:null}
+ _latest(entity_id){const row=this.store.db.prepare("SELECT id,source_at,metadata_json FROM journal_events INDEXED BY idx_journal_entity_time WHERE source_type='native_people_summary' AND event_type='learning' AND visibility='owner' AND entity_id=? AND json_extract(metadata_json,'$.subtype')='people_summary' AND json_extract(metadata_json,'$.model_generated')=1 ORDER BY rowid DESC LIMIT 1").get(entity_id);return row?{...row,metadata:parse(row.metadata_json)}:null}
  _tasks(entity_id){return this.store.db.prepare("SELECT id,status,target_json,metadata_json,created_at FROM actions WHERE kind='activity.maintenance' AND platform='qq' AND json_extract(metadata_json,'$.execution')='model' AND json_extract(target_json,'$.no_publication')=1 AND json_extract(target_json,'$.persona_platform')='main' AND json_extract(target_json,'$.maintenance_kind')='people' AND json_extract(target_json,'$.entity_id')=? ORDER BY created_at DESC LIMIT 30").all(entity_id).map(row=>({...row,target:parse(row.target_json),metadata:parse(row.metadata_json)}))}
  _validResult(value,pack){
   const valid=(item,event=false)=>!!item&&typeof item.text==='string'&&item.text.isWellFormed()&&item.text.length<=(event?240:360)&&redactText(item.text)===item.text&&Array.isArray(item.basis)&&item.basis.length<=4&&(!item.text.trim()?item.basis.length===0:item.basis.length>0)&&item.basis.every(source=>typeof source?.quote==='string'&&!!source.quote.trim()&&pack.records.some(row=>key(row)===key(source)&&row.text.includes(source.quote)))&&(!event||!item.text.trim()||item.basis.some(source=>pack.records.find(row=>key(row)===key(source))?.role==='event'))
@@ -81,7 +81,7 @@ export class NativePeopleSummary{
   if(!cached)return result
   const {saved,pack:cachedPack}=cached,value=saved.metadata.result
   result.cached=true;result.summary={...summary,generated_at:saved.source_at,journal_id:saved.id}
-  const render=(item,event=false,index=0)=>{const sources=[...new Map(item.basis.map(source=>[key(source),{kind:source.kind,id:source.id}])).values()],records=item.basis.map(source=>cachedPack.records.find(row=>key(row)===key(source))),times=records.filter(row=>row.role==='event').map(row=>row.occurred_at).filter(time=>Number.isSafeInteger(time)&&time>0);return{id:saved.id+':'+(event?'event:'+index:'impression'),text:item.text,label:event?'近期互动':'大肥鱼的印象',kind:event?'ai_event_summary':'ai_impression',author:'companion',platform:new Set(records.map(row=>row.platform)).size===1?records[0]?.platform??'':'',...(event?{occurred_at:times.length?Math.max(...times):null}:{at:saved.source_at}),sources,evidence_ids:sources.filter(source=>source.kind==='evidence').map(source=>source.id),source_ref:'',verification:'companion_summary',verification_label:event?'大肥鱼根据记录写的互动总结':'大肥鱼根据相处记录写的主观印象'}}
+  const render=(item,event=false,index=0)=>{const sources=[...new Map(item.basis.map(source=>[key(source),{kind:source.kind,id:source.id}])).values()],records=item.basis.map(source=>cachedPack.records.find(row=>key(row)===key(source))),times=records.filter(row=>row.role==='event').map(row=>row.occurred_at).filter(time=>Number.isSafeInteger(time)&&time>0);return{id:saved.id+':'+(event?'event:'+index:'impression'),text:item.text,label:event?'近期互动':'助手的印象',kind:event?'ai_event_summary':'ai_impression',author:'companion',platform:new Set(records.map(row=>row.platform)).size===1?records[0]?.platform??'':'',...(event?{occurred_at:times.length?Math.max(...times):null}:{at:saved.source_at}),sources,evidence_ids:sources.filter(source=>source.kind==='evidence').map(source=>source.id),source_ref:'',verification:'companion_summary',verification_label:event?'助手根据记录写的互动总结':'助手根据相处记录写的主观印象'}}
   if(value.impression.text)result.impressions=[render(value.impression)]
   result.recent_events=value.recent_events.slice(0,limit).map((item,index)=>render(item,true,index))
   return result
@@ -102,27 +102,55 @@ export class NativePeopleSummary{
   if(!result.duplicate){const row=this.store.db.prepare('SELECT metadata_json FROM actions WHERE id=?').get(result.task.id);this.store.db.prepare('UPDATE actions SET metadata_json=? WHERE id=?').run(JSON.stringify({...parse(row.metadata_json),people_summary_snapshot:pack}),result.task.id)}
   this.issueTask(result.task,{entity_id:pack.person.id,source_fingerprint:pack.fingerprint});return result
  }
- pulse(){
-  if(this.store.readOnly||this._now()<(this.nextAutoAt??0))return{queued:false}
-  this.nextAutoAt=this._now()+60000
-  if(this.store.getDocument('settings')?.value.enabled===false||this.store.getDocument('activity')?.value.enabled!==true||typeof this.issueTask!=='function'||!this.activity?.enqueue)return{queued:false}
-  const policy=this.store.getDocument('activity').value,budget=this.activity.budget.status()
-  if(!valleyDecision(this._now(),policy).valley)return{queued:false,status:'peak'}
-  if(budget.autonomous_wakes>=budget.daily_wake_limit)return{queued:false,status:'budget'}
-  if(this.store.db.prepare("SELECT 1 FROM actions WHERE kind='activity.maintenance' AND json_extract(target_json,'$.maintenance_kind')='people' AND status IN ('queued','leased','running') LIMIT 1").get())return{queued:false,status:'pending'}
-  const cutoff=this._now()-86400000,candidates=this.store.db.prepare("SELECT entity_id,MAX(at) last_at FROM (SELECT COALESCE(e.actor_entity_id,p.entity_id) entity_id,e.recorded_at at FROM evidence e LEFT JOIN platform_identities p ON p.namespace=e.platform AND p.platform_uid=e.actor_uid WHERE e.direction='in' AND e.source_type='user' AND e.recorded_at>=? AND e.actor_uid<>'' UNION ALL SELECT r.object_id entity_id,a.confirmed_at at FROM actions a JOIN relations r ON r.subject_kind='action' AND r.subject_id=a.id AND r.relation='directed_to' AND r.object_kind='entity' WHERE a.status='confirmed' AND a.confirmed_at>=?) WHERE entity_id IS NOT NULL GROUP BY entity_id ORDER BY last_at DESC LIMIT 40").all(cutoff,cutoff)
-  const profile=this._profile();this.autoSkipped??=new Set();let checked=0
+ _backgroundGate(){
+  if(this.store.getDocument('settings')?.value.enabled===false||this.store.getDocument('activity')?.value.enabled!==true)return 'disabled'
+  const policy=this.store.getDocument('activity').value
+  if(!valleyDecision(this._now(),policy).valley)return 'peak'
+  if(this.store.db.prepare("SELECT 1 FROM actions WHERE kind='activity.maintenance' AND json_extract(target_json,'$.maintenance_kind')='people' AND status IN ('queued','leased','running') LIMIT 1").get())return 'pending'
+  const budget=this.activity.budget.status()
+  if(budget.autonomous_wakes>=budget.daily_wake_limit)return 'budget'
+ }
+ planBackground(skipped=new Set()){
+  const status=this._backgroundGate()
+  if(status)return{status,items:[]}
+  const cutoff=this._now()-86400000,candidates=this.store.db.prepare("SELECT entity_id,MAX(at) last_at FROM (SELECT COALESCE(e.actor_entity_id,p.entity_id) entity_id,e.recorded_at at FROM evidence e LEFT JOIN platform_identities p ON p.namespace=e.platform AND p.platform_uid=e.actor_uid WHERE e.direction='in' AND e.source_type='user' AND e.recorded_at>=? AND e.actor_uid<>'' UNION ALL SELECT r.object_id entity_id,a.confirmed_at at FROM actions a CROSS JOIN relations r ON r.subject_kind='action' AND r.subject_id=a.id AND r.relation='directed_to' AND r.object_kind='entity' WHERE a.status='confirmed' AND a.confirmed_at>=?) WHERE entity_id IS NOT NULL GROUP BY entity_id ORDER BY last_at DESC LIMIT 40").all(cutoff,cutoff)
+  const profile=this._profile();const items=[]
   for(const candidate of candidates){
    if(this._now()-candidate.last_at<120000)continue
    const latest=this._latest(candidate.entity_id),snapshotAt=latest?.metadata.task_id?this.store.db.prepare('SELECT created_at FROM actions WHERE id=?').get(latest.metadata.task_id)?.created_at??0:0,skip=candidate.entity_id+':'+candidate.last_at+':'+profile
-   if(snapshotAt>=candidate.last_at&&latest?.metadata.profile_hash===profile||this.autoSkipped.has(skip))continue
+   if(snapshotAt>=candidate.last_at&&latest?.metadata.profile_hash===profile||skipped.has(skip))continue
    if(this._tasks(candidate.entity_id).some(task=>task.metadata.people_summary_snapshot&&task.created_at>=candidate.last_at&&task.target.profile_hash===profile))continue
-   if(++checked>2)break
-   const result=this.store.transaction(()=>{const pack=this._pack(candidate.entity_id);if(!pack.found||!pack.records.length)return{queued:false};const result=this._enqueue(pack,{background:true});return{queued:!result.duplicate,task_id:result.task.id}})
+   items.push({skip,entity_id:candidate.entity_id})
+   if(items.length===2)break
+  }
+  return {status:'current',items}
+ }
+ _applyBackground(plan){
+  this.autoSkipped??=new Set()
+  for(const {entity_id,skip} of plan.items){
+   const result=this.store.transaction(()=>{
+    const pack=this._pack(entity_id)
+    if(!pack.found||!pack.records.length)return{queued:false}
+    const task=this._enqueue(pack,{background:true})
+    return{queued:!task.duplicate,task_id:task.task.id}
+   })
    if(result.queued)return result
    this.autoSkipped.add(skip);if(this.autoSkipped.size>200)this.autoSkipped.delete(this.autoSkipped.values().next().value)
   }
-  return{queued:false,status:'current'}
+  return{queued:false,status:plan.status}
+ }
+ pulse(reader,canCommit){
+  if(this.store.readOnly||this._now()<(this.nextAutoAt??0)||typeof this.issueTask!=='function'||!this.activity?.enqueue)return{queued:false}
+  this.nextAutoAt=this._now()+60000
+  if(!reader)return this._applyBackground(this.planBackground(this.autoSkipped))
+  return reader.run('people',{skipped:[...(this.autoSkipped??[])]}).then(plan=>{
+   if(!plan.items.length||!canCommit())return{queued:false,status:plan.status}
+   // Never enqueue on the strength of a stale worker result. Only IDs come
+   // back from the reader; recheck the latest interactions and source rights.
+   const live=this.planBackground(this.autoSkipped)
+   live.items=live.items.filter(row=>plan.items.some(item=>item.skip===row.skip))
+   return this._applyBackground(live)
+  })
  }
  _trusted(batchOrContext,trusted={}){
   if(this.capability===undefined||trusted.capability!==this.capability)throw Error('人物总结只接受本机闭门维护能力')
@@ -150,7 +178,7 @@ export class NativePeopleSummary{
   fields(input,['impression','recent_events'],'人物总结结果');const {row,target,metadata,pack,batch_id}=this._trusted(null,trusted)
   if(metadata.model_started!==true)throw Error('人物总结需要本轮真实模型已开始处理')
   if(typeof trusted.session_id!=='string'||!trusted.session_id)throw Error('人物总结需要当前真实SDK会话')
-  const validate=(item,event=false)=>{fields(item,['text','basis'],'人物总结条目');if(typeof item.text!=='string'||!item.text.isWellFormed()||item.text.includes('\0')||item.text.length>(event?PEOPLE_SUMMARY_LIMITS.event:PEOPLE_SUMMARY_LIMITS.impression)||redactText(item.text)!==item.text||!Array.isArray(item.basis)||item.basis.length>4)throw Error('人物总结文字或引用格式无效');const text=item.text.trim();if(!text){if(item.basis.length)throw Error('空总结不能伪造引用');return{text:'',basis:[]}}if(!narratesAsCompanion(text))throw Error('请用大肥鱼自己的第一人称写印象与近况，引用中的“我”不算');if(!item.basis.length)throw Error('每条人物总结都需要本轮原文依据')
+  const validate=(item,event=false)=>{fields(item,['text','basis'],'人物总结条目');if(typeof item.text!=='string'||!item.text.isWellFormed()||item.text.includes('\0')||item.text.length>(event?PEOPLE_SUMMARY_LIMITS.event:PEOPLE_SUMMARY_LIMITS.impression)||redactText(item.text)!==item.text||!Array.isArray(item.basis)||item.basis.length>4)throw Error('人物总结文字或引用格式无效');const text=item.text.trim();if(!text){if(item.basis.length)throw Error('空总结不能伪造引用');return{text:'',basis:[]}}if(!narratesAsCompanion(text))throw Error('请用助手自己的第一人称写印象与近况，引用中的“我”不算');if(!item.basis.length)throw Error('每条人物总结都需要本轮原文依据')
    const basis=item.basis.map(source=>{fields(source,['kind','id','quote'],'人物总结原文引用');if(!types.has(source.kind)||typeof source.id!=='string'||typeof source.quote!=='string'||!source.quote.trim()||source.quote.length>240)throw Error('人物总结引用范围无效');const record=pack.records.find(row=>key(row)===key(source));if(!record||!record.text.includes(source.quote))throw Error('人物总结引用不属于本轮已读取原文');return{kind:source.kind,id:source.id,quote:source.quote}})
    if(event&&!basis.some(source=>pack.records.find(row=>key(row)===key(source))?.role==='event'))throw Error('近期互动必须引用本轮真实互动，不能把旧印象改成事件')
    if(/(?:确诊|患有).{0,8}(?:抑郁症|精神病|人格障碍)|(?:猜|推测|肯定|一定).{0,8}(?:性取向|宗教|民族|政治立场)/.test(text))throw Error('人物印象不能推断身份或作心理诊断')

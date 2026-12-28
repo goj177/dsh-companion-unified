@@ -3,7 +3,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {redactText} from './memory-rules.mjs'
 import {assertRunActive} from './run-scope.mjs'
 import {NativeExpressionVisual,isManagedExpressionAsset} from './expression-visual.mjs'
-import {selectTiebaMedia,tiebaMediaEntries,compactTiebaMediaHint} from './tieba-media-selection.mjs'
+import {selectTiebaMedia,tiebaMediaEntries,compactTiebaMediaHint,currentMediaRows} from './tieba-media-selection.mjs'
 import {shanghaiTime} from '../policy.mjs'
 
 const platforms=new Set(['qq','bilibili','tieba'])
@@ -50,8 +50,8 @@ export class NativeExpressionLibrary{
     this.views.delete(key);this.views.set(key,items)
     if(this.views.size>160)this.views.delete(this.views.keys().next().value)
   }
-  list({query='',limit=12,platform='qq'}={}){
-    const rows=this.store.db.prepare("SELECT id,kind,media_type,byte_size,manifest_json FROM assets WHERE kind IN ('image','sticker') ORDER BY created_at DESC,id LIMIT 10000").all()
+  list({query='',limit=12,platform='qq'}={},shortlist){
+    const rows=currentMediaRows(this.store,'recent',shortlist)
     const assets=this.visual.decorate(rows.map(({manifest_json,...row})=>({...row,manifest:JSON.parse(manifest_json)})))
     return selectTiebaMedia({assets,platform,query,limit,now:this.now(),budget:{daily_limit:1}})
   }
@@ -92,8 +92,8 @@ export class NativeExpressionLibrary{
     if(!galleryItem(asset,asset.manifest)||await this.visual.inspectSticker(asset))throw unavailable()
     return {src:'data:'+asset.media_type+';base64,'+asset.bytes.toString('base64')}
   }
-  async screenExistingStickers(){
-    const rows=this.store.db.prepare("SELECT id,media_type,created_at,manifest_json FROM assets WHERE kind IN ('image','sticker') ORDER BY created_at DESC LIMIT 10000").all()
+  async screenExistingStickers(shortlist){
+    const rows=shortlist?currentMediaRows(this.store,'recent',shortlist):this.store.db.prepare("SELECT id,media_type,created_at,manifest_json FROM assets WHERE kind IN ('image','sticker') ORDER BY created_at DESC LIMIT 10000").all()
     for(const row of rows){
       if(!galleryItem(row,JSON.parse(row.manifest_json)))continue
       let asset

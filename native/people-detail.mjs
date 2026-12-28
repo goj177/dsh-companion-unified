@@ -16,7 +16,7 @@ const receiptId=value=>{for(const key of ['message_id','reply_id','rpid','post_i
 const outKey=(platform,kind,receipt)=>{const id=receiptId(receipt);return id?'out:'+platform+':'+(platform==='bilibili'&&String(kind).includes('dynamic')?'dynamic':'message')+':'+id:''}
 const allowedOwner=context=>context?.owner_authorized===true&&context.visibility!=='public'&&!['tieba','bilibili'].includes(context.platform)&&!(context.platform==='qq'&&context.conversation_id?.startsWith('group:'))
 
-export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3}={},trusted={}){
+export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3,event_platform}={},trusted={}){
   if(!(store instanceof NativeStore)||typeof now!=='function')throw Error('熟人详情需要原生存储与可信时钟')
   if(!allowedOwner(trusted))throw Error('熟人印象与近期互动仅限主人设置查看')
   identifier(entity_id,'entity_id');if(!Number.isSafeInteger(event_limit)||event_limit<1||event_limit>10)throw Error('近期互动数量须为1至10')
@@ -35,7 +35,7 @@ export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3}
     if(identity.namespace!=='qq'||value?.schema_version!==1||value.decider!=='companion'||value.subject_uid!==identity.platform_uid||!['liked','disliked'].includes(value.attitude)||typeof value.reason!=='string'||!value.reason.trim()||!validTime(value.decided_at)||!Array.isArray(value.evidence_ids)||!value.evidence_ids.length||value.evidence_ids.length>12||typeof value.decision_event_id!=='string')continue
     const event=store.db.prepare('SELECT *,CAST(text AS BLOB) text_bytes FROM journal_events WHERE id=?').get(value.decision_event_id),meta=parse(event?.metadata_json),proofs=value.evidence_ids.map(evidence)
     if(!event||event.source_type!=='native_qq'||event.entity_id!==entity_id||event.platform!=='qq'||event.source_at!==value.decided_at||meta.event_name!=='qq.affinity_decision'||meta.decider!=='companion'||meta.subject_uid!==identity.platform_uid||meta.attitude!==value.attitude||!sameIds(meta.evidence_ids,value.evidence_ids)||raw(event,'text')!=='自己的相处判断：'+value.reason.trim()||!memory._canJournal(event,owner)||proofs.some(row=>!human(row)||row.platform!=='qq'||row.actor_uid!==identity.platform_uid||row.conversation_id!==event.conversation_id||row.visibility==='secret'||!validTime(row.source_at)||row.source_at>value.decided_at))continue
-    addImpression({id:event.id,...clip(value.reason,500),label:value.attitude==='liked'?'大肥鱼觉得亲近':'大肥鱼目前比较疏离',kind:'companion_judgment',platform:'qq',at:value.decided_at,evidence_ids:[...value.evidence_ids],source_ref:'',source_kind:'journal',source_record_id:event.id,sources:[{kind:'journal',id:event.id},...value.evidence_ids.map(id=>({kind:'evidence',id}))],verification:'companion_judgment',verification_label:'大肥鱼自己的相处判断，不代表客观定论'})
+    addImpression({id:event.id,...clip(value.reason,500),label:value.attitude==='liked'?'助手觉得亲近':'助手目前比较疏离',kind:'companion_judgment',platform:'qq',at:value.decided_at,evidence_ids:[...value.evidence_ids],source_ref:'',source_kind:'journal',source_record_id:event.id,sources:[{kind:'journal',id:event.id},...value.evidence_ids.map(id=>({kind:'evidence',id}))],verification:'companion_judgment',verification_label:'助手自己的相处判断，不代表客观定论'})
   }
   const entries=store.db.prepare("SELECT *,CAST(content AS BLOB) content_bytes FROM memory_entries WHERE actor_entity_id=? AND entity_type='person' AND status IN ('active','pending_confirmation') AND visibility<>'secret' AND (subcategory IN ('person_impression','impression','public_summary') OR predicate IN ('person_impression','impression','印象','public_summary')) ORDER BY source_at DESC,updated_at DESC,id LIMIT 40").all(entity_id)
   for(const entry of entries){
@@ -67,7 +67,16 @@ export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3}
     for(const proof of proofs)covered.add(proof.id)
     add('summary:'+row.id,{id:row.id,...clip(row.content),_text_digest:hash(row.content),label:'记着的互动',kind:'memory_summary',author:'memory',direction:'observation',platform:row.platform||proofs[0].platform,occurred_at:row.source_at,evidence_ids:proofs.map(proof=>proof.id),source_ref:sourceLink(proofs[0].ref),source_kind:'memory',source_record_id:row.id,verification:'source_record',verification_label:'有来源的记忆摘要，不代表独立核实',sources:[{kind:'memory',id:row.id},...proofs.map(proof=>({kind:'evidence',id:proof.id}))]})
   }
-  const incoming=store.db.prepare("SELECT e.id FROM evidence e WHERE e.direction='in' AND e.source_type='user' AND (e.actor_entity_id=? OR EXISTS(SELECT 1 FROM platform_identities p WHERE p.entity_id=? AND p.role<>'account' AND p.namespace=e.platform AND p.platform_uid=e.actor_uid)) AND e.visibility<>'secret' ORDER BY e.source_at DESC,e.recorded_at DESC,e.id LIMIT 120").all(entity_id,entity_id)
+  // Resolve the two identity paths separately so neither scans unrelated
+  // conversations. Deduplicate before limiting, including old unbound rows.
+  const incoming=store.db.prepare(`SELECT id FROM (
+    SELECT id,source_at,recorded_at FROM evidence
+    WHERE direction='in' AND source_type='user' AND visibility<>'secret' AND actor_entity_id=?
+    UNION
+    SELECT e.id,e.source_at,e.recorded_at FROM platform_identities p CROSS JOIN evidence e
+      ON e.platform=p.namespace AND e.actor_uid=p.platform_uid
+    WHERE p.entity_id=? AND p.role<>'account' AND e.direction='in' AND e.source_type='user' AND e.visibility<>'secret'
+  ) ORDER BY source_at DESC,recorded_at DESC,id LIMIT 120`).all(entity_id,entity_id)
   for(const ref of incoming){const row=evidence(ref.id);if(!human(row)||!validTime(row.source_at)||covered.has(row.id))continue
     const owners=row.source_message_id?store.db.prepare("SELECT DISTINCT actor_uid FROM evidence WHERE platform=? AND conversation_id=? AND source_message_id=? AND direction='in' AND source_type='user'").all(row.platform,row.conversation_id,row.source_message_id):[]
     if(owners.some(other=>other.actor_uid&&other.actor_uid!==row.actor_uid))continue
@@ -96,30 +105,56 @@ export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3}
     if(sourceTargetsAction(source,row,target,receipt))return true
     return row.platform==='tieba'&&uidMatches('tieba',receipt.reply_uid)&&(!target.reply_uid||target.reply_uid===receipt.reply_uid)&&receipt.thread_id===target.thread_id&&!!target.post_id&&receipt.parent_post_id===target.post_id&&(!target.sub_reply_id||receipt.parent_sub_reply_id===target.sub_reply_id)
   }
+  // Look up a confirmed action by its receipt. Evidence may still use
+  // several historical aliases, so share one alias map per platform here.
+  const confirmedIds=store.db.prepare(`SELECT id FROM actions WHERE platform=? AND status='confirmed'
+    AND json_extract(receipt_json,'$.server_id')=?`)
+  const evidenceByPlatform=new Map()
+  const evidenceIds=(platform,server)=>{
+    if(!evidenceByPlatform.has(platform)){
+      const index=new Map()
+      const query="SELECT id,source_message_id,receipt_json FROM evidence WHERE platform=? AND direction='out' AND kind<>'receipt' AND visibility<>'secret'"
+      for(const row of store.db.prepare(query).iterate(platform)){
+        const receipt=parse(row.receipt_json)
+        const keys=new Set([row.source_message_id,receipt?.message_id,receipt?.reply_id,receipt?.rpid,receipt?.post_id,receipt?.id,receipt?.server_id])
+        for(const value of keys){
+          if(typeof value!=='string'||!value)continue
+          let ids=index.get(value)
+          if(!ids){ids=[];index.set(value,ids)}
+          if(ids.length<20)ids.push(row.id)
+        }
+      }
+      evidenceByPlatform.set(platform,index)
+    }
+    return evidenceByPlatform.get(platform).get(server)??[]
+  }
+  const actionById=store.db.prepare('SELECT *,CAST(body AS BLOB) body_bytes FROM actions WHERE id=?')
   const evidenceTargetsPerson=row=>{
     if(row.platform==='qq'&&/^private:[1-9]\d*$/.test(row.conversation_id??''))return uidMatches('qq',row.conversation_id.slice(8))
     if(row.platform==='bilibili'&&/^dm:[1-9]\d*$/.test(row.conversation_id??''))return uidMatches('bilibili',row.conversation_id.slice(3))
     const server=receiptId(row.receipt);if(!server)return false
-    return store.db.prepare("SELECT *,CAST(body AS BLOB) body_bytes FROM actions WHERE platform=? AND status='confirmed' AND json_extract(receipt_json,'$.server_id')=?").all(row.platform,server).some(action=>actionTargetsPerson(action)&&raw(action,'body')===row.text&&outKey(action.platform,action.kind,parse(action.receipt_json))===outKey(row.platform,row.kind,row.receipt))
+    return confirmedIds.all(row.platform,server).some(({id})=>{
+      const action=actionById.get(id)
+      return actionTargetsPerson(action)&&raw(action,'body')===row.text&&outKey(action.platform,action.kind,parse(action.receipt_json))===outKey(row.platform,row.kind,row.receipt)
+    })
   }
   const outgoingActionSources=(action,receipt)=>{
     const server=receiptId(receipt),body=raw(action,'body')
-    const ids=store.db.prepare("SELECT id FROM evidence WHERE platform=? AND direction='out' AND kind<>'receipt' AND visibility<>'secret' AND (source_message_id=? OR json_extract(receipt_json,'$.message_id')=? OR json_extract(receipt_json,'$.reply_id')=? OR json_extract(receipt_json,'$.rpid')=? OR json_extract(receipt_json,'$.post_id')=? OR json_extract(receipt_json,'$.id')=? OR json_extract(receipt_json,'$.server_id')=?) LIMIT 20").all(action.platform,...Array(7).fill(server))
-    return ids.map(ref=>evidence(ref.id)).filter(row=>row&&row.direction==='out'&&row.status==='confirmed'&&row.confirmation==='server_receipt'&&row.source_type==='server_action'&&positiveReceipt(row.receipt)&&row.text===body&&outKey(row.platform,row.kind,row.receipt)===outKey(action.platform,action.kind,receipt)&&memory._canEvidence(row,owner)&&evidenceTargetsPerson(row)).map(row=>({kind:'evidence',id:row.id}))
+    return evidenceIds(action.platform,server).map(evidence).filter(row=>row&&row.direction==='out'&&row.status==='confirmed'&&row.confirmation==='server_receipt'&&row.source_type==='server_action'&&positiveReceipt(row.receipt)&&row.text===body&&outKey(row.platform,row.kind,row.receipt)===outKey(action.platform,action.kind,receipt)&&memory._canEvidence(row,owner)&&evidenceTargetsPerson(row)).map(row=>({kind:'evidence',id:row.id}))
   }
   const directed=store.db.prepare("SELECT subject_kind,subject_id FROM relations WHERE relation='directed_to' AND object_kind='entity' AND object_id=?").all(entity_id)
   for(const link of directed){
     if(link.subject_kind==='evidence'){
       const row=evidence(link.subject_id);if(!row)continue;const identity=store.getPlatformIdentity(row.platform,row.actor_uid),key=outKey(row.platform,row.kind,row.receipt)
       if(!row||row.direction!=='out'||row.status!=='confirmed'||row.confirmation!=='server_receipt'||row.source_type!=='server_action'||!positiveReceipt(row.receipt)||row.kind==='receipt'||!(row.actor_uid==='self'||identity?.role==='account')||!memory._canEvidence(row,owner)||!evidenceTargetsPerson(row))continue
-      add(key,{id:row.id,...clip(row.text),_text_digest:hash(row.text),label:'大肥鱼回复',kind:'reply',author:'companion',direction:'out',platform:row.platform,occurred_at:row.source_at,evidence_ids:[row.id],source_ref:sourceLink(row.ref),source_kind:'evidence',source_record_id:row.id,sources:[{kind:'evidence',id:row.id}],verification:'confirmed_receipt',verification_label:'已取得服务器确认的回复'})
+      add(key,{id:row.id,...clip(row.text),_text_digest:hash(row.text),label:'助手回复',kind:'reply',author:'companion',direction:'out',platform:row.platform,occurred_at:row.source_at,evidence_ids:[row.id],source_ref:sourceLink(row.ref),source_kind:'evidence',source_record_id:row.id,sources:[{kind:'evidence',id:row.id}],verification:'confirmed_receipt',verification_label:'已取得服务器确认的回复'})
     }
     if(link.subject_kind==='action'){
-      const row=store.db.prepare('SELECT *,CAST(body AS BLOB) body_bytes FROM actions WHERE id=?').get(link.subject_id),receipt=parse(row?.receipt_json),meta=parse(row?.metadata_json),target=parse(row?.target_json)
+      const row=actionById.get(link.subject_id),receipt=parse(row?.receipt_json),meta=parse(row?.metadata_json),target=parse(row?.target_json)
       if(!actionTargetsPerson(row))continue
       const source=row.source_evidence_id?evidence(row.source_evidence_id):null
       const happened=validTime(receipt.readback?.source_at)?receipt.readback.source_at:validTime(meta.attempted_at)?meta.attempted_at:row.confirmed_at,outputSources=outgoingActionSources(row,receipt)
-      add(outKey(row.platform,row.kind,receipt),{id:row.id,...clip(raw(row,'body')),_text_digest:hash(raw(row,'body')),label:'大肥鱼回复',kind:'reply',author:'companion',direction:'out',platform:row.platform,occurred_at:happened,evidence_ids:source?[source.id]:[],source_ref:row.platform==='tieba'&&/^\d+$/.test(target.thread_id??'')?'https://tieba.baidu.com/p/'+target.thread_id:sourceLink(source?.ref),source_kind:outputSources.length?'evidence':'action',source_record_id:outputSources[0]?.id??row.id,sources:outputSources,verification:'confirmed_receipt',verification_label:'已取得服务器确认的回复'})
+      add(outKey(row.platform,row.kind,receipt),{id:row.id,...clip(raw(row,'body')),_text_digest:hash(raw(row,'body')),label:'助手回复',kind:'reply',author:'companion',direction:'out',platform:row.platform,occurred_at:happened,evidence_ids:source?[source.id]:[],source_ref:row.platform==='tieba'&&/^\d+$/.test(target.thread_id??'')?'https://tieba.baidu.com/p/'+target.thread_id:sourceLink(source?.ref),source_kind:outputSources.length?'evidence':'action',source_record_id:outputSources[0]?.id??row.id,sources:outputSources,verification:'confirmed_receipt',verification_label:'已取得服务器确认的回复'})
     }
   }
   const old=store.db.prepare("SELECT *,CAST(text AS BLOB) text_bytes FROM journal_events WHERE entity_id=? AND source_type='v2_interaction' AND event_type='interaction' AND visibility<>'secret' ORDER BY source_at DESC,id LIMIT 60").all(entity_id)
@@ -133,6 +168,6 @@ export function ownerPeopleDetail({store,now=store?.now,entity_id,event_limit=3}
     const key=meta.source_message_id?(row.direction==='out'?outKey(row.platform,meta.interaction_kind,{server_id:meta.source_message_id}):row.direction+':'+row.platform+':'+row.conversation_id+':'+meta.source_message_id):'historical:'+row.platform+':'+row.direction+':'+row.source_at+':'+hash(raw(row,'text'))
     add(key,{id:row.id,...clip(raw(row,'text')),_text_digest:hash(raw(row,'text')),label:row.direction==='in'?'历史来话':'历史回复记录',kind:'historical_interaction',author:row.direction==='in'?'counterpart':'companion',direction:row.direction,platform:row.platform,occurred_at:row.source_at,evidence_ids:[],source_ref:sourceLink(row.ref),source_kind:'journal',source_record_id:row.id,sources:[{kind:'journal',id:row.id}],verification:'historical_unverified',verification_label:'历史互动原文，未重新核验'})
   }
-  const recent_events=[...events].filter(([key])=>!ambiguous.has(key)).map(([,value])=>{const {_text_digest,...item}=value;return item}).sort((a,b)=>b.occurred_at-a.occurred_at||a.id.localeCompare(b.id)).slice(0,event_limit)
+  const recent_events=[...events].filter(([key,item])=>!ambiguous.has(key)&&(!event_platform||item.platform===event_platform)).map(([,value])=>{const {_text_digest,...item}=value;return item}).sort((a,b)=>b.occurred_at-a.occurred_at||a.id.localeCompare(b.id)).slice(0,event_limit)
   return {found:true,person,impressions:impressions.slice(0,3),recent_events,impression_empty_reason:impressions.length?'':'还没有形成可查看的印象。',events_empty_reason:recent_events.length?'':'还没有带时间且能核对来源的互动记录。',model_calls:0,read_only:true}
 }

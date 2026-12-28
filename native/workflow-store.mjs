@@ -729,15 +729,27 @@ export class NativeWorkflowStore{
     })
   }
 
-  recordInvocation(eventId,artifactId,resultDigest){
+  recordInvocation(eventId,artifactId,resultDigest,resultAsset){
     if(typeof resultDigest!=='string' || !/^[a-f0-9]{64}$/.test(resultDigest))throw new TypeError('调用结果摘要无效')
+    if(resultAsset!==undefined&&resultAsset!=='asset:'+resultDigest)throw new TypeError('调用产物与结果摘要不一致')
     return this.#transaction(()=>{
       const parent=this.getEvent(eventId),ownerScope=parent?.envelope.owner_scope
       const artifact=ownerScope?this.getArtifact(artifactId,{owner_scope:ownerScope}):null
       if(!artifact || artifact.event_id!==eventId || artifact.status!=='approved')throw new Error('工具产物不属于当前任务或审批已失效')
       return this.#recordEvent({source:'tool_result',source_key:stableId('invocation',eventId,artifactId,resultDigest),
-        parent_event_id:eventId,artifact_id:artifactId,artifact_digest:artifact.digest,result_digest:resultDigest},this.#time())
+        parent_event_id:eventId,artifact_id:artifactId,artifact_digest:artifact.digest,result_digest:resultDigest,
+        ...(resultAsset?{result_asset_id:resultAsset}:{})},this.#time())
     })
+  }
+
+  latestToolResult(id,{owner_scope}){
+    const artifact=this.getArtifact(id,{owner_scope})
+    if(!artifact)return null
+    const row=this.#one(`SELECT json_extract(envelope,'$.result_asset_id') asset_id FROM events
+      WHERE source='tool_result' AND json_extract(envelope,'$.artifact_id')=?
+      AND json_extract(envelope,'$.parent_event_id')=? AND json_type(envelope,'$.result_asset_id')='text'
+      ORDER BY created_at DESC,id DESC LIMIT 1`,id,artifact.event_id)
+    return /^asset:[a-f0-9]{64}$/.test(row?.asset_id??'')?row.asset_id:null
   }
 
   getWake(id){return decode(this.#one('SELECT * FROM wakes WHERE id=?',id),'data')}

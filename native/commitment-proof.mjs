@@ -1,4 +1,4 @@
-import {nativeActionConfirmation} from './action-recall.mjs'
+import {nativeActionConfirmation,tiebaPublicationVisibilityFacts} from './action-recall.mjs'
 import {isPlainObject} from './contracts.mjs'
 import {fields, rawText, redactText, timestamp} from './memory-rules.mjs'
 import {NativeOutbox} from './outbox.mjs'
@@ -140,7 +140,7 @@ function published(store, target, proof, clock) {
   if (!event) throw new Error('找不到该发表动作对应的原生回执事件')
   return {kind, action_id: action.id, confirmed_at, confirmation, server_id: receipt.server_id,
     ...(kind === 'tieba.post' ? {thread_id: receipt.thread_id} : {}),
-    ...(typeof receipt.visible === 'boolean' ? {public_visible: receipt.visible} : {})}
+    ...(tiebaPublicationVisibilityFacts(kind, receipt) ?? (typeof receipt.visible === 'boolean' ? {public_visible: receipt.visible} : {}))}
 }
 
 function subtitleEvidence(store, event, evidenceIds) {

@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
     const TIEBA_BARS = 'tieba.bars', PROACTIVE_POST_BARS = 'tieba.proactive_post_bars', REPLY_EACH_READ_BARS = 'tieba.reply_each_read_bars'
     const TIEBA_BAR_SELECTIONS = [PROACTIVE_POST_BARS,REPLY_EACH_READ_BARS]
     const FIELDS = {
-      speech:{common:[bool('enabled','开启表达提醒','写回复时减少套话，让表达更自然。'),select('level','提示详细程度',[['light','简短'],['standard','标准']]),bool('repetition_hints','提醒重复句式','近期多次使用相似句式时，提醒大肥鱼根据当前话题调整表达。')],advanced:[]},
+      speech:{common:[bool('enabled','开启表达提醒','写回复时减少套话，让表达更自然。'),select('level','提示详细程度',[['light','简短'],['standard','标准']]),bool('repetition_hints','提醒重复句式','近期多次使用相似句式时，提醒助手根据当前话题调整表达。')],advanced:[]},
       mood:{common:[bool('enabled','记录共享心情'),bool('policy.auto_judge','低频判断心情变化'),select('policy.inject_mode','带入对话的方式',[['off','不带入'],['mood','当前心情'],['event','有明显变化时']])],advanced:[slider('policy.baseline','平常心情基线',0,100,'0—100',{decimal:true}),slider('policy.floor','心情下限',0,100,'0—100',{decimal:true}),num('policy.decay_half_hours','平复一半所需小时','',{min:0.01,decimal:true}),slider('policy.significant_delta','明显变化阈值',0,100,'',{decimal:true}),num('policy.inject_per_day','每日心情注入上限')]},
       hormone:{common:[bool('enabled','记录精力与压力'),select('mode','如何影响聊天',[['active','结合心情调整表达'],['observe','只观察变化']])],advanced:[
         num('policy.daily_token_budget','精力消耗基准（Token）','',{min:1,max:1000000000}),num('policy.rest_after_minutes','休息多久后恢复（分钟）','',{min:0.01,max:10000,decimal:true}),num('policy.recovery_half_hours','恢复一半所需小时','',{min:0.01,max:10000,decimal:true}),
@@ -72,10 +72,10 @@ window.__ModuleLoader__.load({
         num('policy.max_cards','最多保留学习项','',{min:1,max:1000}),num('policy.max_hint_chars','每次最多带入学习字数','',{min:0,max:2000}),num('policy.meme_cooldown_minutes','同一个梗再次使用间隔（分钟）','',{min:0,max:10000,decimal:true}),num('policy.recent_window_minutes','重复使用检查范围（分钟）','',{min:1,max:10000,decimal:true}),num('policy.max_meme_uses_per_context','同一话题内最多用梗次数','',{min:1,max:100}),num('policy.review_retry_minutes','整理失败后等待分钟','',{min:1,max:10000,decimal:true}),num('policy.review_max_attempts','每条来源最多整理几次','',{min:1,max:100}),
       ]},
       opportunities:{common:[bool('enabled','活动总开关'),bool('idle.enabled','空闲自主活动'),minutes('idle.min_idle_ms','空闲多久再找机会','贴吧、B站的评论监测与自动回复不重置此计时。'),minutes('idle.explore_every_ms','探索机会间隔'),minutes('idle.chat_every_ms','主动聊天机会间隔'),bool('budget.urgent_human_allowed','为真人新消息保留及时回应')],advanced:[choices('idle.explore_platforms','可探索平台',[['bilibili','B站'],['tieba','贴吧']]),choices('idle.qq_targets','主动聊天对象',[['owner','主人'],['group','群友'],['contact','指定好友']]),f('qq.group_conversations','允许主动聊天的群','qq_groups','每行填写一个群号'),f('qq.private_conversations','允许主动私聊的好友','qq_contacts','每行一个完整QQ号，并勾选上面的“指定好友”。只会联系QQ好友；来信回复仍遵守私聊设置。'),bool('qq.profile_authorized','允许更换自身头像和昵称'),num('qq.quiet_start_hour','QQ安静时段开始','0—23',{max:23}),num('qq.quiet_end_hour','QQ安静时段结束','开始和结束相同表示不另设安静时段',{max:23}),f('time_zone','作息时区'),list('holidays','节假日','每行一个 YYYY-MM-DD')]},
-      budget:{common:[num('budget.daily_wake_limit','每日主动唤醒上限（次）','只限制自主浏览、主动搭话与后台整理；手动执行和回应来信不限次数。0暂停自主唤醒。',{min:0}),num('budget.max_steps','单次任务最多步骤','',{min:1,max:100})],advanced:[num('batching.max_concurrent','同时思考任务总上限','各平台共用此上限；已生成的评论发表独立运行',{min:1,max:100}),num('batching.max_per_platform','单平台同时思考上限','同平台发表另用独立队列，每个平台一次发表一条',{min:1,max:100}),seconds('batching.batch_ms','普通消息合并窗口'),num('batching.max_batch','一批最多事件数','',{min:1}),num('mood_judge.max_per_day','每日心情判断上限')]},
+      budget:{common:[num('budget.daily_wake_limit','每日主动唤醒上限（次）','只限制自主浏览、主动搭话与后台整理；手动执行和回应来信不限次数。0暂停自主唤醒。',{min:0}),num('budget.max_steps','单次任务最多步骤','',{min:1,max:100})],advanced:[num('batching.max_concurrent','同时思考任务总上限','各平台共用此上限；已生成的评论发表独立运行',{min:1,max:100}),num('batching.max_per_platform','单平台同时思考上限','同平台发表使用独立队列',{min:1,max:100}),num('batching.max_publications_per_platform','单平台同时发送上限','可以同时准备多条发送，平台自己的发表额度和间隔照常执行',{min:1,max:100,defaultValue:1}),seconds('batching.batch_ms','普通消息合并窗口'),num('batching.max_batch','一批最多事件数','',{min:1}),num('mood_judge.max_per_day','每日心情判断上限')]},
       bilibili:{common:[bool('enabled','启用B站'),num('bilibili.limits.read_per_round','每轮最多浏览视频数','读取失败会在本轮换候选；尝试数最多为此值的2倍，不冒充完整看完',{min:1,max:30}),num('bilibili.limits.reply_per_round','每轮评论总上限','视频下评论与回复别人合计；0表示只浏览',{min:0,max:30}),bool('bilibili.permissions.comment','允许评论和回复'),bool('bilibili.interaction.reply_to_comments','主动参与评论区讨论','批量读取少量留言，优先挑有内容的回复；与视频评论共用每轮上限。'),bool('bilibili.permissions.dynamic','允许发动态'),bool('bilibili.permissions.stickers','允许合适的表情包'),list('bilibili.preferences.like','感兴趣的内容'),list('bilibili.preferences.dislike','不感兴趣的内容')],advanced:[num('bilibili.interaction.comment_sample_size','每次批量浏览最多带入评论数','1—10，默认6条，在本批视频间分配；不按视频数倍增，不额外开模型请求。',{min:1,max:10}),list('bilibili.preferences.keywords','关注关键词'),bool('bilibili.sharing.enabled','允许分享内容'),bool('bilibili.permissions.direct_message','允许私信回复'),bool('bilibili.permissions.live_danmaku','允许发送直播弹幕'),num('bilibili.sharing.daily_limit','每天分享上限'),num('bilibili.risk.write_daily','浏览评论与发动态日上限'),num('bilibili.risk.reply_daily','来信回复日上限','独立于浏览评论和动态；未设置时沿用上项数值。每小时时限和发送间隔仍共用。'),seconds('bilibili.risk.write_gap_ms','两次发表最小间隔'),num('bilibili.risk.read_daily','每天读取上限'),bool('bilibili.transcription.enabled','无字幕时允许本地转写'),select('bilibili.transcription.model','转写模型',[['tiny','tiny'],['base','base'],['small','small'],['medium','medium']]),bool('bilibili.diary.enabled','记录公开日记'),bool('bilibili.diary.private_enabled','记录私密日记')]},
       inbox:{common:[bool('enabled','监测回复与提及'),select('scope','监测范围',[['both','回复与提及'],['replies','只看回复'],['mentions','只看提及']]),seconds('poll_interval_ms','收件箱检查间隔'),bool('all_day','全天收集新消息','收集事件本身不调用模型；处理仍遵守统一活动安排')],advanced:[bool('once_per_person','同一人只触发一次'),bool('mention_summary','收集提及摘要'),choices('channels','监测哪些消息',[['replies','评论回复'],['mentions','提到自己'],['dm','私信'],['live','直播弹幕']]),select('dm_scope','私信接收范围',[['owner','仅主人'],['allowlist','允许名单'],['all','全部私信']]),list('dm_allowed_uids','允许接收私信的B站UID'),bool('dm_seed_on_start','首次开启跳过旧私信'),f('room_uid','直播间号'),select('live_scope','直播弹幕范围',[['owner','仅主人'],['mention','提到自己'],['all','全部弹幕']]),list('live_ignore_uids','忽略的直播用户UID'),bool('live_seed_on_start','首次开启跳过历史弹幕')]},
-      tieba:{common:[bool('enabled','启用贴吧'),list(TIEBA_BARS,'常逛的吧'),choices(PROACTIVE_POST_BARS,'允许主动发帖的吧',[],'从常逛的吧中勾选。空闲浏览和手动刷一轮都适用，需同时开启「发新帖」。'),choices(REPLY_EACH_READ_BARS,'逐帖回帖的吧',[],'在选中的吧，主动浏览和手动刷一轮都会给本轮读到且尚未回过的帖子各写一条普通回复，遵守本轮名额与发送间隔。'),list('tieba.learning.excluded_bars','不从这些吧学习','每行一个吧名。仍可阅读和正常互动。'),list('tieba.ignored_reply_bars','永久忽略来信的吧','每行填写一个实际吧名。忽略这些吧的回复和艾特。'),list('tieba.keywords','关注话题'),num('tieba.limits.read_per_round','每轮最多浏览帖数','按打开的不同帖子计数，翻页不重复；读取失败可能提前结束',{min:1,max:30}),num('tieba.limits.reply_per_round','每轮评论总上限','普通帖子评论与楼中楼合计；0 表示不回帖',{min:0,max:30}),num('tieba.limits.sub_reply_per_round','其中楼中楼上限','包含在评论总上限中；0表示不回楼中楼',{min:0,max:30}),bool('tieba.comment_inbox.enabled','监测并回应评论回复','全天检查别人对自己帖子、评论和楼中楼的回复；空检查不调用模型，不重置主动活动空闲计时。'),seconds('tieba.comment_inbox.poll_interval_ms','评论回复检查间隔'),bool('tieba.permissions.reply','允许评论帖子和回帖'),bool('tieba.permissions.sub_reply','精确回复到楼中楼','回复某楼先定位该楼；回复楼中楼某个人时绑定那条子评论，定位失败不改发新楼'),bool('tieba.permissions.new_thread','允许发新帖'),bool('tieba.permissions.topic_mention','主动发帖时允许艾特','仅在主题内容确实需要对方参与时使用真实艾特。'),bool('tieba.permissions.edit_signature','允许自行修改签名','大肥鱼可在刷帖时更新自己的贴吧个性签名。'),bool('tieba.permissions.images','允许图片和表情包'),bool('tieba.permissions.direct_message','允许回复贴吧私信'),bool('tieba.inbox.enabled','监测新私信','空收件箱不调用模型；首次开启默认跳过旧消息')],advanced:[num('tieba.reply_context.peer_history_limit','双方历史往来最多几条','大肥鱼和对方合计，优先当前楼的公开往来。0 表示不带入。',{min:0,max:50,defaultValue:3}),num('tieba.reply_context.nearby_reply_limit','同楼附近发言最多几条','用于楼中楼。0 表示不带入，上下文较长时会少带几条。',{min:0,max:10,defaultValue:4}),bool('tieba.comment_inbox.seed_on_start','首次开启跳过旧评论回复'),num('tieba.comment_inbox.max_pages','每次评论通知最多检查页数','每页通常20条；未扫描完保留检查点。',{min:1,max:30}),bool('tieba.inbox.allow_legacy_auth','允许官方旧版IM认证','该官方接口首次认证不使用TLS并传输登录态；消息正文随后加密。仅在理解此风险并明确允许后开启。'),seconds('tieba.inbox.poll_interval_ms','私信检查间隔'),seconds('tieba.inbox.gap_ms','私信发送最小间隔'),num('tieba.inbox.daily_limit','每天最多发送私信数'),bool('tieba.inbox.seed_on_start','首次开启跳过旧私信'),num('tieba.limits.reply_per_day','每天回帖上限'),num('tieba.limits.sub_reply_per_day','每天楼中楼上限'),num('tieba.limits.new_thread_per_day','每天新帖上限'),seconds('tieba.limits.reply_gap_ms','两次回复间隔'),bool('tieba.permissions.sign','自动签到'),bool('tieba.learning.bar_style_enabled','按吧积累说话参考'),bool('tieba.diary.enabled','记录公开日记'),bool('tieba.diary.private_enabled','记录私密日记')]},
+      tieba:{common:[bool('enabled','启用贴吧'),list(TIEBA_BARS,'常逛的吧'),list('tieba.learning.corpus_bars','对话语料来源吧','每行一个吧名，最多 16 个。独立采集公开对话，不会因此逛吧、发帖或回帖。排除名单优先，留空关闭。'),choices(PROACTIVE_POST_BARS,'允许主动发帖的吧',[],'从常逛的吧中勾选。空闲浏览和手动刷一轮都适用，需同时开启「发新帖」。'),choices(REPLY_EACH_READ_BARS,'逐帖回帖的吧',[],'在选中的吧，主动浏览和手动刷一轮都会给本轮读到且尚未回过的帖子各写一条普通回复，遵守本轮名额与发送间隔。'),list('tieba.learning.excluded_bars','不从这些吧学习','每行一个吧名。仍可阅读和正常互动。'),list('tieba.ignored_reply_bars','永久忽略来信的吧','每行填写一个实际吧名。忽略这些吧的回复和艾特。'),list('tieba.keywords','关注话题'),num('tieba.limits.read_per_round','每轮最多浏览帖数','按打开的不同帖子计数，翻页不重复；读取失败可能提前结束',{min:1,max:30}),num('tieba.limits.reply_per_round','每轮评论总上限','普通帖子评论与楼中楼合计；0 表示不回帖',{min:0,max:100}),num('tieba.limits.sub_reply_per_round','其中楼中楼上限','包含在评论总上限中；0表示不回楼中楼',{min:0,max:100}),bool('tieba.comment_inbox.enabled','监测并回应评论回复','全天检查别人对自己帖子、评论和楼中楼的回复；空检查不调用模型，不重置主动活动空闲计时。'),seconds('tieba.comment_inbox.poll_interval_ms','评论回复检查间隔'),bool('tieba.permissions.reply','允许评论帖子和回帖'),bool('tieba.permissions.sub_reply','精确回复到楼中楼','回复某楼先定位该楼；回复楼中楼某个人时绑定那条子评论，定位失败不改发新楼'),bool('tieba.permissions.new_thread','允许发新帖'),bool('tieba.permissions.topic_mention','主动发帖时允许艾特','仅在主题内容确实需要对方参与时使用真实艾特。'),bool('tieba.permissions.edit_signature','允许自行修改签名','助手可在刷帖时更新自己的贴吧个性签名。'),bool('tieba.permissions.images','允许图片和表情包'),bool('tieba.permissions.direct_message','允许回复贴吧私信'),bool('tieba.inbox.enabled','监测新私信','空收件箱不调用模型；首次开启默认跳过旧消息')],advanced:[list('tieba.chapter_publication_limits','章回发表截止','每行填写帖子编号和最后允许发表的回号，如 12345678 20。限额内优先发表，超过的回目留在队列中。'),num('tieba.reply_context.peer_history_limit','双方历史往来最多几条','助手和对方合计，优先当前楼的公开往来。0 表示不带入。',{min:0,max:50,defaultValue:3}),num('tieba.reply_context.nearby_reply_limit','同楼附近发言最多几条','用于楼中楼。0 表示不带入，上下文较长时会少带几条。',{min:0,max:10,defaultValue:4}),bool('tieba.comment_inbox.seed_on_start','首次开启跳过旧评论回复'),num('tieba.comment_inbox.max_pages','每次评论通知最多检查页数','每页通常20条；未扫描完保留检查点。',{min:1,max:30}),bool('tieba.inbox.allow_legacy_auth','允许官方旧版IM认证','该官方接口首次认证不使用TLS并传输登录态；消息正文随后加密。仅在理解此风险并明确允许后开启。'),seconds('tieba.inbox.poll_interval_ms','私信检查间隔'),seconds('tieba.inbox.gap_ms','私信发送最小间隔'),num('tieba.inbox.daily_limit','每天最多发送私信数'),bool('tieba.inbox.seed_on_start','首次开启跳过旧私信'),num('tieba.limits.reply_per_day','每天回帖上限'),num('tieba.limits.sub_reply_per_day','每天楼中楼上限'),num('tieba.limits.new_thread_per_day','每天新帖上限'),seconds('tieba.limits.reply_gap_ms','两次回复间隔'),bool('tieba.permissions.sign','自动签到'),bool('tieba.learning.bar_style_enabled','按吧积累说话参考'),bool('tieba.diary.enabled','记录公开日记'),bool('tieba.diary.private_enabled','记录私密日记')]},
       qq_owner:{common:[f('qq.owner_conversation','主人 QQ 号','qq_owner','普通 QQ 用这个号码核对主人。官方 QQ 机器人使用扫码授权的身份。')],advanced:[]},
       qq:{common:[bool('enabled','启用QQ'),select('qq.participation.mode','群里怎么回应',[['all','全部消息'],['mentions','仅明确找我'],['interest_or_mention','感兴趣或明确找我']]),minutes('qq.participation.window_ms','话题统计时长'),num('qq.participation.max_topics','最多参与话题数','每个群独立计算；0表示不设此项上限',{min:0,max:1000}),bool('qq.participation.mention_exempt','明确找我时不受话题上限限制'),list('qq.participation.address_names','我的称呼'),list('qq.participation.interest_terms','额外感兴趣的关键词'),bool('qq.participation.learned_interests','结合公开学习记录选择兴趣'),select('qq.access.dm_policy','私聊接收范围',[['open','开放'],['allowlist','允许名单'],['disabled','关闭']]),list('qq.access.allowed_private_uids','允许私聊的QQ','保留完整QQ号，每行一个'),select('qq.access.group_policy','群聊接收范围',[['open','开放'],['allowlist','允许名单'],['disabled','关闭']]),list('qq.access.allowed_group_uids','允许接收消息的群','保留完整群号，每行一个')],advanced:[select('qq.transport.mode','连接方式',[['forward','正向WebSocket'],['reverse','反向WebSocket']]),f('qq.transport.url','WebSocket地址'),f('qq.transport.napcat_login_url','NapCat 登录页地址','普通 QQ 账号扫码时打开的管理页。'),bool('qq.access.owner_group_tools','主人在群里使用 DSH 工具','只有本轮发言者通过主人身份核验时才生效。'),f('qq.transport.host','反向监听地址'),num('qq.transport.port','反向监听端口','',{max:65535}),bool('qq.access.ignore_self','忽略自己发送的消息'),num('qq.writes.per_minute','每分钟最多发送数'),num('qq.writes.per_day','每天最多发送数'),bool('qq.conversation.split_final_reply','短回复分条发送','同一轮的短回复可按完整句子拆成多个气泡，最多三条。长回复沿用现有发送方式。'),bool('qq.conversation.interim_messages','发送处理中提示')]},
     }
@@ -87,15 +87,15 @@ window.__ModuleLoader__.load({
       learning:{common:['enabled'],labels:{enabled:'学习总开关',max_reflections_per_task:'每轮最多记几条心得',max_context_chars:'聊天时心得字数上限',max_topics:'最多保留几个兴趣话题'}},
       learning_loop:{more:[['聊天时怎么用',['policy.max_hint_chars','policy.meme_cooldown_minutes','policy.recent_window_minutes','policy.max_meme_uses_per_context']],['保存与重试',['policy.max_cards','policy.review_retry_minutes','policy.review_max_attempts']]]},
       opportunities:{labels:{enabled:'活动总开关','idle.enabled':'空闲时自己找事做','idle.min_idle_ms':'空闲多久后活动（分钟）','idle.explore_every_ms':'自动浏览间隔（分钟）','idle.chat_every_ms':'主动聊天间隔（分钟）','budget.urgent_human_allowed':'有人找时及时回应','idle.explore_platforms':'平时逛哪里','idle.qq_targets':'主动找谁聊天','qq.group_conversations':'主动聊天的群号','qq.private_conversations':'主动私聊的好友QQ号','qq.profile_authorized':'可以自己换头像和昵称','qq.quiet_start_hour':'安静时段开始（几点）','qq.quiet_end_hour':'安静时段结束（几点）',time_zone:'时区'},sections:[['什么时候活动',['idle.min_idle_ms','idle.explore_every_ms','idle.chat_every_ms']]],more:[['QQ主动聊天',['idle.qq_targets','qq.group_conversations','qq.private_conversations','qq.profile_authorized','qq.quiet_start_hour','qq.quiet_end_hour']],['活动范围与日期',['idle.explore_platforms','time_zone','holidays']]]},
-      budget:{common:['budget.daily_wake_limit','budget.max_steps'],labels:{'budget.daily_wake_limit':'每天最多主动活动（次）','budget.max_steps':'一轮最多操作几步','batching.max_concurrent':'最多同时处理几件事','batching.max_per_platform':'每个平台同时处理几件事','batching.batch_ms':'消息等多久合并（秒）','batching.max_batch':'每批最多几条消息','mood_judge.max_per_day':'每天最多感受几次心情'},more:[['处理速度与回答',['batching.max_concurrent','batching.max_per_platform','batching.batch_ms','batching.max_batch','mood_judge.max_per_day']]]},
+      budget:{common:['budget.daily_wake_limit','budget.max_steps'],labels:{'budget.daily_wake_limit':'每天最多主动活动（次）','budget.max_steps':'一轮最多操作几步','batching.max_concurrent':'最多同时处理几件事','batching.max_per_platform':'每个平台同时处理几件事','batching.max_publications_per_platform':'每个平台同时发送几条','batching.batch_ms':'消息等多久合并（秒）','batching.max_batch':'每批最多几条消息','mood_judge.max_per_day':'每天最多感受几次心情'},more:[['处理速度与回答',['batching.max_concurrent','batching.max_per_platform','batching.max_publications_per_platform','batching.batch_ms','batching.max_batch','mood_judge.max_per_day']]]},
       bilibili:{labels:{'bilibili.limits.read_per_round':'一轮最多看几个视频','bilibili.limits.reply_per_round':'一轮最多评论几条','bilibili.permissions.comment':'评论和回复','bilibili.interaction.reply_to_comments':'主动和评论区的人聊天','bilibili.permissions.dynamic':'发动态','bilibili.permissions.stickers':'用表情包','bilibili.interaction.comment_sample_size':'一轮参考几条评论','bilibili.sharing.enabled':'分享看到的内容','bilibili.permissions.direct_message':'回复私信','bilibili.permissions.live_danmaku':'发直播弹幕','bilibili.sharing.daily_limit':'每天最多分享几次','bilibili.risk.write_daily':'浏览评论和动态的每日上限','bilibili.risk.reply_daily':'每天最多回复来信几次','bilibili.risk.write_gap_ms':'两次发表间隔（秒）','bilibili.risk.read_daily':'每天最多读取几次','bilibili.transcription.enabled':'没字幕时转成文字','bilibili.transcription.model':'转写模型'},sections:[['刷视频',['bilibili.limits.read_per_round','bilibili.limits.reply_per_round']],['可以做什么',['bilibili.permissions.comment','bilibili.interaction.reply_to_comments','bilibili.permissions.dynamic','bilibili.permissions.stickers']],['兴趣',['bilibili.preferences.like','bilibili.preferences.dislike']]],more:[['其他互动',['bilibili.sharing.enabled','bilibili.permissions.direct_message','bilibili.permissions.live_danmaku','bilibili.sharing.daily_limit']],['每天的次数',['bilibili.risk.write_daily','bilibili.risk.reply_daily','bilibili.risk.write_gap_ms','bilibili.risk.read_daily']],['阅读与日记',['bilibili.interaction.comment_sample_size','bilibili.preferences.keywords','bilibili.transcription.enabled','bilibili.transcription.model','bilibili.diary.enabled','bilibili.diary.private_enabled']]]},
       inbox:{labels:{enabled:'自动查看新消息',scope:'看哪些提醒',poll_interval_ms:'隔多久检查（秒）',all_day:'全天检查',once_per_person:'每个人只回应一次',mention_summary:'带入被提到的内容',channels:'接收哪些消息',dm_scope:'接收谁的私信',dm_allowed_uids:'允许的B站用户ID',dm_seed_on_start:'开启时跳过旧私信',room_uid:'直播间号',live_scope:'接收哪些弹幕',live_ignore_uids:'忽略的B站用户ID',live_seed_on_start:'开启时跳过旧弹幕'},more:[['消息范围',['channels','once_per_person','mention_summary']],['私信',['dm_scope','dm_allowed_uids','dm_seed_on_start']],['直播弹幕',['room_uid','live_scope','live_ignore_uids','live_seed_on_start']]]},
-      tieba:{common:['enabled',TIEBA_BARS,PROACTIVE_POST_BARS,REPLY_EACH_READ_BARS,'tieba.limits.read_per_round','tieba.limits.reply_per_round','tieba.limits.sub_reply_per_round','tieba.permissions.reply','tieba.permissions.sub_reply','tieba.permissions.new_thread','tieba.permissions.topic_mention','tieba.permissions.edit_signature','tieba.permissions.images','tieba.comment_inbox.enabled','tieba.comment_inbox.poll_interval_ms'],labels:{'tieba.limits.read_per_round':'一轮最多看几个帖子','tieba.limits.reply_per_round':'一轮最多回几条','tieba.limits.sub_reply_per_round':'其中楼中楼最多几条','tieba.ignored_reply_bars':'永久忽略来信的吧','tieba.comment_inbox.enabled':'有人回复时自动回应','tieba.comment_inbox.poll_interval_ms':'隔多久检查回复（秒）','tieba.permissions.reply':'评论和回帖','tieba.permissions.sub_reply':'回复到楼中楼','tieba.permissions.new_thread':'发新帖','tieba.permissions.images':'用图片和表情包','tieba.permissions.direct_message':'回复私信','tieba.inbox.enabled':'自动查看私信','tieba.comment_inbox.seed_on_start':'开启时跳过旧回复','tieba.comment_inbox.max_pages':'每次最多检查几页回复','tieba.inbox.allow_legacy_auth':'启用旧版私信登录','tieba.inbox.poll_interval_ms':'隔多久检查私信（秒）','tieba.inbox.gap_ms':'两条私信间隔（秒）','tieba.inbox.daily_limit':'每天最多发几条私信','tieba.inbox.seed_on_start':'开启时跳过旧私信','tieba.limits.reply_per_day':'每天最多回帖几条','tieba.limits.sub_reply_per_day':'每天最多回楼中楼几条','tieba.limits.new_thread_per_day':'每天最多发几个帖子','tieba.limits.reply_gap_ms':'两次回复间隔（秒）','tieba.learning.bar_style_enabled':'学习各个吧的说话方式'},sections:[['逛哪些吧',['tieba.bars']],['每轮数量',['tieba.limits.read_per_round','tieba.limits.reply_per_round','tieba.limits.sub_reply_per_round']],['可以做什么',['tieba.permissions.reply','tieba.permissions.sub_reply','tieba.permissions.new_thread','tieba.permissions.images']],['自动看回复',['tieba.comment_inbox.enabled','tieba.comment_inbox.poll_interval_ms','tieba.ignored_reply_bars']]],more:[['回帖上下文',['tieba.reply_context.peer_history_limit','tieba.reply_context.nearby_reply_limit']],['私信',['tieba.permissions.direct_message','tieba.inbox.enabled','tieba.inbox.allow_legacy_auth','tieba.inbox.poll_interval_ms','tieba.inbox.gap_ms','tieba.inbox.daily_limit','tieba.inbox.seed_on_start']],['次数与检查范围',['tieba.comment_inbox.seed_on_start','tieba.comment_inbox.max_pages','tieba.limits.reply_per_day','tieba.limits.sub_reply_per_day','tieba.limits.new_thread_per_day','tieba.limits.reply_gap_ms']],['学习与日记',['tieba.keywords','tieba.permissions.sign','tieba.learning.bar_style_enabled','tieba.diary.enabled','tieba.diary.private_enabled']]]},
+      tieba:{common:['enabled',TIEBA_BARS,'tieba.learning.corpus_bars',PROACTIVE_POST_BARS,REPLY_EACH_READ_BARS,'tieba.limits.read_per_round','tieba.limits.reply_per_round','tieba.limits.sub_reply_per_round','tieba.permissions.reply','tieba.permissions.sub_reply','tieba.permissions.new_thread','tieba.permissions.topic_mention','tieba.permissions.edit_signature','tieba.permissions.images','tieba.comment_inbox.enabled','tieba.comment_inbox.poll_interval_ms'],labels:{'tieba.limits.read_per_round':'一轮最多看几个帖子','tieba.limits.reply_per_round':'一轮最多回几条','tieba.limits.sub_reply_per_round':'其中楼中楼最多几条','tieba.ignored_reply_bars':'永久忽略来信的吧','tieba.comment_inbox.enabled':'有人回复时自动回应','tieba.comment_inbox.poll_interval_ms':'隔多久检查回复（秒）','tieba.permissions.reply':'评论和回帖','tieba.permissions.sub_reply':'回复到楼中楼','tieba.permissions.new_thread':'发新帖','tieba.permissions.images':'用图片和表情包','tieba.permissions.direct_message':'回复私信','tieba.inbox.enabled':'自动查看私信','tieba.comment_inbox.seed_on_start':'开启时跳过旧回复','tieba.comment_inbox.max_pages':'每次最多检查几页回复','tieba.inbox.allow_legacy_auth':'启用旧版私信登录','tieba.inbox.poll_interval_ms':'隔多久检查私信（秒）','tieba.inbox.gap_ms':'两条私信间隔（秒）','tieba.inbox.daily_limit':'每天最多发几条私信','tieba.inbox.seed_on_start':'开启时跳过旧私信','tieba.limits.reply_per_day':'每天最多回帖几条','tieba.limits.sub_reply_per_day':'每天最多回楼中楼几条','tieba.limits.new_thread_per_day':'每天最多发几个帖子','tieba.limits.reply_gap_ms':'两次回复间隔（秒）','tieba.learning.bar_style_enabled':'学习各个吧的说话方式'},sections:[['逛哪些吧',['tieba.bars']],['对话学习',['tieba.learning.corpus_bars']],['每轮数量',['tieba.limits.read_per_round','tieba.limits.reply_per_round','tieba.limits.sub_reply_per_round']],['可以做什么',['tieba.permissions.reply','tieba.permissions.sub_reply','tieba.permissions.new_thread','tieba.permissions.images']],['自动看回复',['tieba.comment_inbox.enabled','tieba.comment_inbox.poll_interval_ms','tieba.ignored_reply_bars']]],more:[['章回发表',['tieba.chapter_publication_limits']],['回帖上下文',['tieba.reply_context.peer_history_limit','tieba.reply_context.nearby_reply_limit']],['私信',['tieba.permissions.direct_message','tieba.inbox.enabled','tieba.inbox.allow_legacy_auth','tieba.inbox.poll_interval_ms','tieba.inbox.gap_ms','tieba.inbox.daily_limit','tieba.inbox.seed_on_start']],['次数与检查范围',['tieba.comment_inbox.seed_on_start','tieba.comment_inbox.max_pages','tieba.limits.reply_per_day','tieba.limits.sub_reply_per_day','tieba.limits.new_thread_per_day','tieba.limits.reply_gap_ms']],['学习与日记',['tieba.keywords','tieba.permissions.sign','tieba.learning.bar_style_enabled','tieba.diary.enabled','tieba.diary.private_enabled']]]},
       qq:{labels:{'qq.access.require_mention':'群里只回应@我','qq.access.dm_policy':'接收谁的私聊','qq.access.allowed_private_uids':'允许私聊的QQ号','qq.access.group_policy':'接收哪些群的消息','qq.access.allowed_group_uids':'接收消息的群号','qq.transport.url':'连接地址','qq.transport.host':'监听地址','qq.transport.port':'端口','qq.writes.per_minute':'每分钟最多发几条','qq.writes.per_day':'每天最多发几条','qq.conversation.interim_messages':'回复前显示处理中'},sections:[['群里怎么回应',['qq.participation.mode','qq.participation.window_ms','qq.participation.max_topics','qq.participation.mention_exempt','qq.participation.address_names','qq.participation.interest_terms','qq.participation.learned_interests']]],more:[['谁能找我',['qq.access.dm_policy','qq.access.allowed_private_uids','qq.access.group_policy','qq.access.allowed_group_uids']],['连接与发送',['qq.transport.mode','qq.transport.url','qq.transport.host','qq.transport.port','qq.access.ignore_self','qq.writes.per_minute','qq.writes.per_day','qq.conversation.split_final_reply','qq.conversation.interim_messages']]]},
     }
-    const INPUT_HINTS={'expression.media_preference':'QQ、B 站和贴吧共用这项偏好。1 档只在明显贴合时考虑，10 档更愿意找图、收藏和用表情。发图受各平台权限和额度限制。','qq.participation.mode':'兴趣先由本地候选筛选，再由大肥鱼决定是否开口；不感兴趣就保持安静。明确找我包括@、回复我的消息和直接叫配置的称呼。','qq.participation.window_ms':'滚动统计，每个群独立计算；引用同一话题或内容相近时合并，未发出不算实际参与。','qq.participation.max_topics':'0表示不设此项上限。同一话题连续交流不按消息条数累加，待发或结果未知的回复会暂占名额。','qq.participation.address_names':'每行一个，至少2个字；同时识别当前QQ人设名字。引用里的称呼不算直接找我。','qq.participation.interest_terms':'每行一个，至少2个字；只作为候选，不强制遇到关键词就回。','qq.participation.learned_interests':'只从有公开来源的学习兴趣中补充，不使用其他私聊的内容。','memory.max_injection_chars':'字数越少，聊天带入的记忆越省Token。','budget.daily_wake_limit':'0表示暂停主动活动。','bilibili.limits.reply_per_round':'0表示只看不说。','tieba.limits.reply_per_round':'0 表示不回帖。新主题使用单独的发帖权限。','tieba.limits.sub_reply_per_round':'包含在上面的回复总数里。','qq.group_conversations':'每行一个群号。','qq.quiet_end_hour':'与开始时间相同，表示不另设安静时段。','holidays':'每行一个日期，如2026-11-03。','tieba.inbox.allow_legacy_auth':'旧接口首次登录未加密，了解风险后再开启。','policy.daily_token_budget':'数值越大，同样的活动消耗精力越少。','policy.debt_max':'状态按0—100显示，这里限制熬夜带来的精力折损。','policy.night_end_hour':'与开始时间相同，表示不另设夜间时段。'}
+    const INPUT_HINTS={'expression.media_preference':'QQ、B 站和贴吧共用这项偏好。1 档只在明显贴合时考虑，10 档更愿意找图、收藏和用表情。发图受各平台权限和额度限制。','qq.participation.mode':'兴趣先由本地候选筛选，再由助手决定是否开口；不感兴趣就保持安静。明确找我包括@、回复我的消息和直接叫配置的称呼。','qq.participation.window_ms':'滚动统计，每个群独立计算；引用同一话题或内容相近时合并，未发出不算实际参与。','qq.participation.max_topics':'0表示不设此项上限。同一话题连续交流不按消息条数累加，待发或结果未知的回复会暂占名额。','qq.participation.address_names':'每行一个，至少2个字；同时识别当前QQ人设名字。引用里的称呼不算直接找我。','qq.participation.interest_terms':'每行一个，至少2个字；只作为候选，不强制遇到关键词就回。','qq.participation.learned_interests':'只从有公开来源的学习兴趣中补充，不使用其他私聊的内容。','memory.max_injection_chars':'字数越少，聊天带入的记忆越省Token。','budget.daily_wake_limit':'0表示暂停主动活动。','bilibili.limits.reply_per_round':'0表示只看不说。','tieba.limits.reply_per_round':'0 表示不回帖。新主题使用单独的发帖权限。','tieba.limits.sub_reply_per_round':'包含在上面的回复总数里。','qq.group_conversations':'每行一个群号。','qq.quiet_end_hour':'与开始时间相同，表示不另设安静时段。','holidays':'每行一个日期，如2026-11-03。','tieba.inbox.allow_legacy_auth':'旧接口首次登录未加密，了解风险后再开启。','policy.daily_token_budget':'数值越大，同样的活动消耗精力越少。','policy.debt_max':'状态按0—100显示，这里限制熬夜带来的精力折损。','policy.night_end_hour':'与开始时间相同，表示不另设夜间时段。'}
     const ACTIVITY_SETTING_HELP={
-      'idle.enabled':'空闲达到设定时长后，大肥鱼可以自己刷内容或主动聊天。',
+      'idle.enabled':'空闲达到设定时长后，助手可以自己刷内容或主动聊天。',
       'idle.explore_every_ms':'两次自动浏览机会至少相隔多久。到时间还要符合空闲时长和活动时段。',
       'idle.chat_every_ms':'两次主动 QQ 聊天机会至少相隔多久。实际搭话取决于可联系的对象和安静时段。',
       'idle.explore_platforms':'选择空闲时轮流逛哪些平台。',
@@ -104,6 +104,7 @@ window.__ModuleLoader__.load({
       'budget.max_steps':'一轮活动最多让模型处理几步。读帖或调用工具后继续思考会进入下一步。',
       'batching.max_concurrent':'所有平台合计能同时运行几轮模型任务。生成好的内容由发表队列另行发送。',
       'batching.max_per_platform':'同一个平台能同时运行几轮模型任务，同时受总并发上限约束。',
+      'batching.max_publications_per_platform':'单个平台同一时刻可处理的发表任务数。平台限额和发送间隔仍在提交时生效。',
       'batching.batch_ms':'普通自动任务在入队后等待多久再处理，以便合并可一起处理的来信。实时来信使用独立的等待设置。',
       'batching.max_batch':'一轮模型任务最多合并几条同范围的来信。内容过长或预算不足时会分批。',
       'mood_judge.max_per_day':'每天最多自动根据真实互动评估几次心情。设为 0 会暂停自动评估。',
@@ -111,7 +112,7 @@ window.__ModuleLoader__.load({
     const PLATFORM_SETTING_HELP={
       opportunities:{enabled:'控制后台浏览、主动聊天、来信处理和资料整理。开启后，各项活动继续按自己的设置和时段运行。'},
       tieba:{enabled:'开启后可以浏览贴吧、查看新回复和执行已授权的互动。','tieba.permissions.new_thread':'控制能否发新的贴吧主题。自主浏览和手动刷一轮还要核对允许发帖的吧。'},
-      bilibili:{enabled:'开启后可以浏览 B 站、查看新消息和执行已授权的互动。','bilibili.permissions.dynamic':'允许大肥鱼在 B 站发布自己的动态。'},
+      bilibili:{enabled:'开启后可以浏览 B 站、查看新消息和执行已授权的互动。','bilibili.permissions.dynamic':'允许助手在 B 站发布自己的动态。'},
       qq:{enabled:'开启 QQ 连接并接收符合当前会话规则的消息。'},
     }
     for(const [name,spec]of Object.entries(FIELDS)){
@@ -300,7 +301,7 @@ window.__ModuleLoader__.load({
     const stat=(label,value)=>{const text=printable(value);return h('div',{className:'oj3-stat'},hint(label),h('div',{className:'oj3-value',style:{'--oj-value-length':Math.max(8,String(text).length)}},text))}
     const busyTask = task => ['queued','leased','running','pending','submitted'].includes(task?.status)
     const taskState = task => ({queued:'排队中',pending:'排队中',leased:'执行中',running:'执行中',submitted:'已提交',completed:'已完成',done:'已完成',failed:'执行失败',blocked:'受限',cancelled:'已取消',draft:'待确认',unknown:'结果待核对'}[task?.display_status??task?.status]??(task?.status?'状态待确认':'尚无任务'))
-    const taskReason = reason => ({ready:'等待执行',reply_wait:'等待平台回复额度恢复',valley:'等待谷时',peak:'等待谷时',outside_valley:'等待谷时',valley_ending:'本次谷时快结束了，等待下一次机会',budget:'今日自主预算不足',money_budget:'共享费用预算不足，暂停新的模型调用',disabled:'主动活动已关闭',module_paused:'渠道模块已暂停',platform_blocked:'平台暂时受限，等待处理',owner_bar_ignored:'已永久忽略此吧来信',quiet_hours:'当前处于安静时段',approval_required:'等待确认发表',completed:'已完成',running:'正在执行',leased:'已领取任务',no_runner:'暂时无法执行'}[reason]??reason??'')
+    const taskReason = reason => ({ready:'等待执行',chapter_order:'等待前面的回目完成',chapter_hold:'超出当前发表回号，待继续指令',chapter_priority:'等待本批章回先发',reply_wait:'等待平台回复额度恢复',valley:'等待谷时',peak:'等待谷时',outside_valley:'等待谷时',valley_ending:'本次谷时快结束了，等待下一次机会',budget:'今日自主预算不足',money_budget:'共享费用预算不足，暂停新的模型调用',disabled:'主动活动已关闭',module_paused:'渠道模块已暂停',platform_blocked:'平台暂时受限，等待处理',owner_bar_ignored:'已永久忽略此吧来信',quiet_hours:'当前处于安静时段',approval_required:'等待确认发表',completed:'已完成',running:'正在执行',leased:'已领取任务',no_runner:'暂时无法执行'}[reason]??reason??'')
     const platformLabel = state => {
       const status=state?.status||state?.login_state
       const labels={inbox_partial:'部分收件通道受限',inbox_error:'收件检查失败，等待重试',quota_exhausted:'读取额度已用完，收件暂停',ready:'已就绪',verification_stale:'上次登录核验成功，等待刷新核验',unavailable:'暂时不可用',error:'平台状态暂时无法读取',connected:'已连接',connecting:'连接中',disconnected:'未连接',paused:'已暂停',verification_required:'需要手动验证',account_offline:'QQ 账号已离线',account_mismatch:'账号与当前绑定不一致',signed_out:state?.credential_configured?'登录待确认':'未登录'}
@@ -323,22 +324,79 @@ window.__ModuleLoader__.load({
       return String(value)
     }
     function buildPatch(edits,fields){const patch=Object.create(null);for(const field of fields)if(Object.hasOwn(edits,field.path))set(patch,field.path,decodeField(field,edits[field.path]));return patch}
+    // Keep only a successful home response in this renderer. Never persist
+    // form edits, and do not reuse a read that crossed a settings write.
+    let homePreview=null,previewTimer,previewRevision=0
+    function clearHomePreview(){
+      previewRevision++
+      homePreview=null
+      window.clearTimeout(previewTimer)
+    }
+    function rememberHome(result){
+      clearHomePreview()
+      homePreview=result
+      previewTimer=window.setTimeout(clearHomePreview,60000)
+    }
     async function apiRequest(path,body,{fetcher=window.fetch.bind(window),signal}={}){
       const response=await fetcher(API+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',signal,headers:{accept:'application/json',...(body===undefined?{}:{'content-type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})})
-      let data;try{data=await response.json()}catch{throw new Error('接口尚未就绪或未返回有效结果')}
-      if(!response.ok||data?.ok!==true){const unavailable=[404,501,503].includes(response.status);throw Object.assign(new Error(unavailable?'此功能接口尚未就绪'+(data?.error?'：'+data.error:''):data?.error||data?.message||'操作未完成，未确认保存成功'),{conflict:response.status===409||data?.conflict===true,unavailable})}
+      if(body!==undefined||response.status===401||response.status===403)clearHomePreview()
+      let data;try{data=await response.json()}catch(error){if(response.ok&&networkReadError(error))throw error;throw Object.assign(new Error('接口尚未就绪或未返回有效结果'),{httpStatus:response.status})}
+      if(!response.ok||data?.ok!==true){const unavailable=[404,501,503].includes(response.status);throw Object.assign(new Error(unavailable?'此功能接口尚未就绪'+(data?.error?'：'+data.error:''):data?.error||data?.message||'操作未完成，未确认保存成功'),{conflict:response.status===409||data?.conflict===true,unavailable,httpStatus:response.status})}
       return data
     }
-    async function readPanelData(path,fetcher,timeoutMessage){
-      const controller=typeof AbortController==='function'?new AbortController():undefined
-      let timer
-      try{
-        const deadline=new Promise((_,reject)=>{timer=window.setTimeout(()=>{reject(new Error(timeoutMessage));controller?.abort()},12000)})
-        return await Promise.race([apiRequest(path,undefined,{fetcher,signal:controller?.signal}),deadline])
-      }finally{window.clearTimeout(timer)}
+    const newController=()=>typeof AbortController==='function'?new AbortController():null
+    const networkReadError=error=>error?.httpStatus==null&&(error?.name==='NetworkError'||/failed to fetch|networkerror|network request failed|load failed|ECONNRESET|ERR_(?:NETWORK_CHANGED|CONNECTION_RESET)/i.test(error?.message??''))
+    function waitForReadRetry(ms,signal){
+      return new Promise(resolve=>{
+        const done=()=>{
+          window.clearTimeout(timer)
+          signal?.removeEventListener('abort',done)
+          resolve()
+        }
+        const timer=window.setTimeout(done,ms)
+        signal?.addEventListener('abort',done,{once:true})
+      })
     }
-    const readSettingsSnapshot=fetcher=>readPanelData('/snapshot?compact=1',fetcher,'读取设置超时，请点刷新重试')
-    const readActivity=(fetcher,compact)=>readPanelData(compact?'/activity?compact=1':'/activity',fetcher,'读取活动超时，请点刷新重试')
+    async function readPanelData(path,fetcher,timeoutMessage,signal){
+      // Keep the original 12s budget for the first two attempts. When the host
+      // stalls, retry the visible settings read once more after the queue clears.
+      const settingsRead=path.startsWith('/snapshot?')||path.startsWith('/panel-part?')
+      const maxTimeoutRetries=settingsRead?2:1
+      const timedOut=()=>Object.assign(new Error(timeoutMessage),{readTimeout:true})
+      const start=Date.now()
+      for(let attempt=0;attempt<=maxTimeoutRetries;attempt++){
+        if(signal?.aborted)throw new Error('面板读取已取消')
+        const controller=newController(),sent=Date.now()
+        let ms=12000
+        if(attempt===0)ms=5000
+        if(attempt===1)ms=Math.max(1,12000-(Date.now()-start))
+        let timer,cancel
+        try{
+          const stop=new Promise((_,reject)=>{
+            cancel=()=>{reject(new Error('面板读取已取消'));controller?.abort()}
+            signal?.addEventListener('abort',cancel,{once:true})
+            timer=window.setTimeout(()=>{reject(timedOut());controller?.abort()},ms)
+          })
+          const data=await Promise.race([apiRequest(path,undefined,{fetcher,signal:controller?.signal}),stop])
+          if(path.startsWith('/snapshot?')&&data.timing&&Number.isFinite(data.timing.received_at)&&Number.isFinite(data.timing.service_ms)){
+            const {received_at,service_ms}=data.timing
+            data.openTiming={prior:sent-start,wait:Math.max(0,received_at-sent),service:service_ms,receive:Math.max(0,Date.now()-received_at-service_ms)}
+          }
+          if(data.platform&&data.state?.status==='pending')throw timedOut()
+          if(!data.platform||data.state?.status!=='error'||attempt>0)return data
+        }catch(error){
+          const transient=networkReadError(error)||error.readTimeout||[502,503,504].includes(error.httpStatus)
+          if(!transient||signal?.aborted)throw error
+          if(attempt>=(error.readTimeout?maxTimeoutRetries:1)){
+            if(networkReadError(error))throw new Error('暂时无法连接本机设置服务，请点刷新重试。')
+            throw error
+          }
+        }finally{window.clearTimeout(timer);if(cancel)signal?.removeEventListener('abort',cancel)}
+        await waitForReadRetry(attempt===0?100:1000,signal)
+      }
+    }
+    const readSettingsSnapshot=(fetcher,home,signal)=>readPanelData('/snapshot?compact=1&view='+(home?'home':'shell'),fetcher,'读取设置超时，请点刷新重试',signal)
+    const readActivity=(fetcher,compact,signal)=>readPanelData(compact?'/activity?compact=1':'/activity',fetcher,'读取活动超时，请点刷新重试',signal)
     function mergeCompactActivity(previous,current){
       if(!Array.isArray(previous?.tasks)||!Array.isArray(current?.tasks))return current
       const reports=new Map(previous.tasks.filter(task=>task?.report).map(task=>[task.id,task]))
@@ -411,7 +469,7 @@ window.__ModuleLoader__.load({
       async function save(){
         if(gate.current.busy('operation'))return
         setBusy(true);setNotice(null)
-        try{await gate.current.run('operation',async()=>{if(!Number.isSafeInteger(base.current))throw new Error('缺少配置版本，请重新读取');const cleanedSelections=Object.fromEntries([...selectedBars].filter(([path])=>Object.hasOwn(edits,path)||Object.hasOwn(edits,TIEBA_BARS)&&Array.isArray(settingValue(doc.value,path))));const patch=buildPatch({...edits,...cleanedSelections},fields);const result=await apiRequest('/documents/'+encodeURIComponent(doc.id),{expected_revision:base.current,patch},{fetcher});if(alive.current){setEdits({});setNotice({text:result.restart_required?'已保存，重新载入后生效':result.message??'已保存'});try{await onSaved?.()}catch(error){if(alive.current)setNotice({text:'已保存，刷新未完成：'+error.message,error:true})}}})}
+        try{await gate.current.run('operation',async()=>{if(!Number.isSafeInteger(base.current))throw new Error('缺少配置版本，请重新读取');const cleanedSelections=Object.fromEntries([...selectedBars].filter(([path])=>Object.hasOwn(edits,path)||Object.hasOwn(edits,TIEBA_BARS)&&Array.isArray(settingValue(doc.value,path))));const patch=buildPatch({...edits,...cleanedSelections},fields);const result=await apiRequest('/documents/'+encodeURIComponent(doc.id),{expected_revision:base.current,patch},{fetcher});if(alive.current){setEdits({});setNotice({text:result.restart_required?'已保存，重新载入后生效':result.message??'已保存'});try{await onSaved?.(result)}catch(error){if(alive.current)setNotice({text:'已保存，刷新未完成：'+error.message,error:true})}}})}
         catch(error){if(alive.current)setNotice({text:error.message+(error.conflict?'；你的草稿仍保留，请读取最新设置后核对。':''),error:true})}finally{if(alive.current)setBusy(false)}
       }
       const rows=items=>items.map(field=>h(Field,{key:field.path,field:barFields.get(field.path)??field,value:selectedBars.get(field.path)??valueAt(field.path)??field.defaultValue,disabled:busy,onChange:value=>{if(!Object.keys(edits).length)base.current=latest.current.revision;setEdits(old=>({...old,[field.path]:value}))}}))
@@ -488,9 +546,9 @@ window.__ModuleLoader__.load({
       }
       async function restore(version){
         await run(async()=>{
-          await apiRequest(url+'/restore',{version_id:version.id,expected_revision:revision,reason:'在设置中恢复人设版本 '+version.version},{fetcher})
+          const restored=await apiRequest(url+'/restore',{version_id:version.id,expected_revision:revision,reason:'在设置中恢复人设版本 '+version.version},{fetcher})
           if(!alive.current)return
-          await onSaved?.();await load()
+          await onSaved?.(restored);await load()
           if(alive.current)setNotice({text:'已恢复该版本的正文和文风。'})
         })
       }
@@ -517,9 +575,11 @@ window.__ModuleLoader__.load({
     const PERSONA_TRAIT_LABELS={abstract:'抽象程度',sharp:'锋利程度',gentle:'温和程度',talkative:'话量'}
     const personaTrait=(key,label)=>slider('traits.'+key,label,0,10,'',{decimal:true})
     function PersonaForm({platform,record,master,onSaved,fetcher,showFollow=true,dialogueStudy=false}){
-      const own=record?.own,effective=record?.effective,[draft,setDraft]=React.useState(()=>own?structuredClone(own):null),[busy,setBusy]=React.useState(false),[notice,setNotice]=React.useState(null)
+      const own=record?.own,effective=record?.effective,[draft,setDraft]=React.useState(()=>own??null),[busy,setBusy]=React.useState(false),[notice,setNotice]=React.useState(null)
       const [page,setPage]=React.useState('identity'),dirty=React.useRef(false),gate=React.useRef(createOperationGate()),alive=useAlive()
-      React.useEffect(()=>{if(!dirty.current&&own)setDraft(structuredClone(own))},[own?.id,own?.revision])
+      React.useEffect(()=>{if(!dirty.current&&own)setDraft(own)},[own?.id,own?.revision])
+      const visited=React.useRef(new Set(['identity']))
+      const showPage=id=>{visited.current.add(id);setPage(id)}
       if(!own||!draft)return card(NAMES[platform],null,note('人设尚未就绪，请先完成原生资料迁移。'))
       const update=(path,value)=>{dirty.current=true;setDraft(old=>{const next=structuredClone(old);set(next,path,value);return next})}
       const follow=platform!=='main'&&!!draft.follow_main,disabled=busy||follow
@@ -536,7 +596,7 @@ window.__ModuleLoader__.load({
           if(voice[key].length>100)throw Error('文风参考每项最多 100 条。请减少勾选的项目或先整理已有内容。')
         }
         update('voice',voice)
-        setPage('references')
+        showPage('references')
         setNotice({text:'已加入文风参考。点击「保存人设」生效。'})
       }
       async function save(){
@@ -549,7 +609,7 @@ window.__ModuleLoader__.load({
           for(const [key,label] of Object.entries(PERSONA_TRAIT_LABELS))if(traits[key]!==undefined)traits[key]=decodeField(personaTrait(key,label),traits[key])
           const main_profile_id=follow?(master?.id??draft.main_profile_id??'persona-main'):(draft.main_profile_id??'persona-main')
           const payload={expected_revision:draft.revision,reason:'在原生设置中修改人设',name:draft.name,self_ref:draft.self_ref??'我',owner_address:draft.owner_address??'主人',body_md:draft.body_md??'',traits,voice,follow_main:follow,...(platform!=='main'?{main_profile_id}:{})}
-          const result=await apiRequest('/profiles/'+platform,payload,{fetcher});if(alive.current){dirty.current=false;if(result.profile)setDraft(structuredClone(result.profile));setNotice({text:result.message??'人设已保存'});try{await onSaved?.()}catch(error){if(alive.current)setNotice({text:'人设已保存，刷新未完成：'+error.message,error:true})}}
+          const result=await apiRequest('/profiles/'+platform,payload,{fetcher});if(alive.current){dirty.current=false;if(result.profile)setDraft(structuredClone(result.profile));setNotice({text:result.message??'人设已保存'});try{await onSaved?.(result)}catch(error){if(alive.current)setNotice({text:'人设已保存，刷新未完成：'+error.message,error:true})}}
         })}catch(error){if(alive.current)setNotice({text:error.message+(error.conflict?'；你的独立稿仍保留，请读取最新人设后核对。':''),error:true})}finally{if(alive.current)setBusy(false)}
       }
       async function refresh(){
@@ -561,7 +621,7 @@ window.__ModuleLoader__.load({
       const row=(path,label,type='text',extra={})=>renderField(f(path,label,type,'',extra))
       return card(NAMES[platform],platform==='main'?'用于「欧鲸鲸的家」的普通对话。':null,
         h('div',{className:'oj3-persona-toolbar'},
-          h('nav',{className:'oj3-subnav',role:'tablist','aria-label':'当前人设编辑'},pages.map(([id,label])=>h('button',{key:id,type:'button',role:'tab',className:'oj3-subtab','aria-selected':page===id,onClick:()=>setPage(id)},label))),
+          h('nav',{className:'oj3-subnav',role:'tablist','aria-label':'当前人设编辑'},pages.map(([id,label])=>h('button',{key:id,type:'button',role:'tab',className:'oj3-subtab','aria-selected':page===id,onClick:()=>showPage(id)},label))),
           h('div',{className:'oj3-actions'},button(busy?'保存中…':'保存人设',save,busy||!dirty.current,true),button('刷新人设',refresh,busy))),
         notice?note(notice.text,notice.error):null,
         platform!=='main'&&showFollow?hint(own.follow_main?'正在使用主人设':'正在使用独立人设'):null,
@@ -571,11 +631,11 @@ window.__ModuleLoader__.load({
           h('label',{className:'oj3-label'},'人设正文',h('textarea',{className:'oj3-field oj3-manuscript','aria-label':'人设正文',value:shown.body_md??'',disabled,onChange:event=>update('body_md',event.target.value)})),
           h('details',null,h('summary',null,'表达偏好'),Object.entries(PERSONA_TRAIT_LABELS).map(([key,label])=>renderField(personaTrait(key,label)))),
           dirty.current&&effective?h('details',null,h('summary',null,'查看已保存的人设正文'),h('div',{className:'oj3-pre'},effective.name+'\n'+(effective.body_md??''))):null),
-        h('section',{hidden:page!=='references','aria-label':'文风参考'},
+        visited.current.has('references')?h('section',{hidden:page!=='references','aria-label':'文风参考'},
           row('voice.samples','说话参考句','lines',{rows:8,hint:'每行一句。按当前话题借用语气和节奏。'}),
           row('voice.quirks','说话小习惯','lines',{rows:8,hint:'写平时怎么接话、何时展开和何时收住。标为「原文」的摘录也保存在这里。'}),
-          h('details',null,h('summary',null,'语气词与句式'),row('voice.particles','常用语气词','lines'),row('voice.patterns','参考句式','lines'))),
-        dialogueStudy?h('section',{hidden:page!=='study','aria-label':'提炼口吻'},h(DialogueStudy,{fetcher,onInsert:insertDialogue,savedSource:excerpts,disabled,following:follow})):null,
+          h('details',null,h('summary',null,'语气词与句式'),row('voice.particles','常用语气词','lines'),row('voice.patterns','参考句式','lines'))):null,
+        dialogueStudy&&visited.current.has('study')?h('section',{hidden:page!=='study','aria-label':'提炼口吻'},h(DialogueStudy,{fetcher,onInsert:insertDialogue,savedSource:excerpts,disabled,following:follow})):null,
         follow?null:h(PersonaVersions,{platform,revision:own.revision,disabled:busy||dirty.current,onSaved,fetcher}))
     }
     function QQMainPersona({record,document,canManage,onSaved,fetcher}){
@@ -597,7 +657,7 @@ window.__ModuleLoader__.load({
           const result=await apiRequest('/profiles/qq/follow-main',draft,{fetcher})
           if(!alive.current)return
           setDraft(null);setNotice({text:result.message??'QQ 人设来源已保存'})
-          try{await onSaved?.()}catch(error){if(alive.current)setNotice({text:'已保存，刷新未完成：'+error.message,error:true})}
+          try{await onSaved?.(result)}catch(error){if(alive.current)setNotice({text:'已保存，刷新未完成：'+error.message,error:true})}
         })}catch(error){
           if(alive.current)setNotice({text:error.message,error:true})
         }finally{if(alive.current)setBusy(false)}
@@ -629,7 +689,7 @@ window.__ModuleLoader__.load({
       return h('div',{className:'oj3-reply-learning'},button(
         removeOnly?'撤回点赞':saved?'👍 已点赞':'👍 学这条',toggle,busy,false,{
           className:'oj3-btn oj3-reply-like','aria-label':removeOnly?'撤回这条回复的点赞':'学这条回复',
-          ...(!removeOnly?{'aria-pressed':saved}:{}),title:saved?'撤回这条回复的点赞':'保存为大肥鱼的学习参考',
+          ...(!removeOnly?{'aria-pressed':saved}:{}),title:saved?'撤回这条回复的点赞':'保存为助手的学习参考',
         }),error?note(error,true):null)
     }
     const REPLY_CORRECTIONS={template:'这句太模板',missed_context:'没接住话'}
@@ -662,9 +722,12 @@ window.__ModuleLoader__.load({
       const {followups,corrections}=action.reply_feedback??{}
       return [followups>0?'对方跟进 '+followups+' 条':'',corrections>0?'对方纠正 '+corrections+' 条':''].filter(Boolean).join(' · ')
     }
+    const isTiebaPublication=kind=>kind==='tieba.reply'||kind==='tieba.post'
     function TaskAction({action,replyLearning}){
       const url=resultUrl(action.url)
-      return h('article',{className:'oj3-task-result'},h('div',{className:'oj3-inline'},h('strong',null,action.label??'操作结果'),h('span',{className:'oj3-badge'},({confirmed:'已发送',queued:'等待发送',draft:'待确认',leased:'准备发送',submitting:'正在发送',submitted:'已提交',unknown:'结果待确认',blocked:'发送受限',cancelled:'已取消',failed:'发送失败'})[action.status]??action.status_label??taskState(action))),
+      const visibilityPending=action.visibility==='pending'||action.visibility==='not_public'&&isTiebaPublication(action.kind)
+      const sentLabel=visibilityPending?'已发送 · 公开可见性待核验':'已发送'
+      return h('article',{className:'oj3-task-result'},h('div',{className:'oj3-inline'},h('strong',null,action.label??'操作结果'),h('span',{className:'oj3-badge'},({confirmed:sentLabel,queued:'等待发送',draft:'待确认',leased:'准备发送',submitting:'正在发送',submitted:'已提交',unknown:'结果待确认',blocked:'发送受限',cancelled:'已取消',failed:'发送失败'})[action.status]??action.status_label??taskState(action))),
         action.destination?hint(action.destination):null,action.text_preview?h('blockquote',{className:'oj3-reply-text'},action.text_preview):null,
         replyFeedbackLabel(action)?hint(replyFeedbackLabel(action)):null,
         action.text_truncated?h('details',null,h('summary',null,action.text_complete===false?'展开原文片段':'展开完整原文'),h('div',{className:'oj3-pre'},action.text)):null,
@@ -775,9 +838,13 @@ window.__ModuleLoader__.load({
           (report?.notes??[]).map((text,index)=>h('div',{key:index},hint(text)))))
     }
 
-    function TaskList({activity,platform,onRefresh,replyLearning}){
+    function TaskList({activity,platform,onRefresh,replyLearning,readError}){
       const [filter,setFilter]=React.useState(platform??''),[view,setView]=React.useState('all')
       const [type,setType]=React.useState(''),[query,setQuery]=React.useState(''),[shown,setShown]=React.useState(12)
+      if(!Array.isArray(activity?.tasks)||readError&&!activity.tasks.length){
+        return h('div',{className:'oj3-inline',role:'status'},readError?'活动记录尚未加载。':'正在读取最近活动…',
+          readError&&onRefresh?button('刷新',onRefresh):null)
+      }
       const terms=foldActivityText(query).trim().split(/\s+/).filter(Boolean)
       const events=listedTasks(activity,platform||filter).filter(task=>{
         if(!activityTypeMatches(task,type))return false
@@ -794,6 +861,7 @@ window.__ModuleLoader__.load({
       const set=(setter,value)=>{setter(value);setShown(12)}
       const options=items=>items.map(([value,label])=>h('option',{key:value,value},label))
       return h(React.Fragment,null,
+        readError?hint('以下是上次读取的活动。'):null,
         h('div',{className:'oj3-activity-toolbar'},
           h('input',{className:'oj3-field oj3-activity-search',type:'search','aria-label':'搜索活动',placeholder:'搜回复内容、吧名或帖子链接',value:query,maxLength:160,onChange:event=>set(setQuery,event.target.value)}),
           !platform?h('select',{className:'oj3-field','aria-label':'任务平台',value:filter,onChange:event=>set(setFilter,event.target.value)},options([['','全部平台'],['tieba','贴吧'],['bilibili','B站'],['qq','QQ'],['system','系统']])):null,
@@ -829,6 +897,8 @@ window.__ModuleLoader__.load({
     function workflowDeliveryState(delivery){
       if(delivery?.status==='confirmed'){
         if(delivery.visibility==='public')return '已确认发送 · 平台标记公开可见'
+        if(isTiebaPublication(delivery.kind)&&['not_public','pending'].includes(delivery.visibility))return '已确认发送 · 公开可见性待核验'
+        if(delivery.visibility==='not_public')return '平台已受理 · 标记不可见'
         if(delivery.visibility==='pending')return '平台已受理 · 公开可见性待核验'
         return '已确认发送'
       }
@@ -906,7 +976,7 @@ window.__ModuleLoader__.load({
     async function requestManualRound(platform, {readLimit,replyLimit,bar}, fetcher) {
       const limits = {}
       if(String(readLimit).trim())limits.read_per_round=decodeField(num('read_per_round','仅本轮浏览数量','',{min:1,max:30}),readLimit)
-      if(String(replyLimit).trim())limits.reply_per_round=decodeField(num('reply_per_round','仅本轮最多评论数','',{min:0,max:30}),replyLimit)
+      if(String(replyLimit).trim())limits.reply_per_round=decodeField(num('reply_per_round','仅本轮最多评论数','',{min:0,max:platform==='tieba'?100:30}),replyLimit)
       const result=await apiRequest('/rounds',{platform,...limits,...(platform==='tieba'&&bar.trim()?{bar:bar.trim()}: {})},{fetcher})
       if(!result.task?.id||!result.task.status)throw new Error('接口未返回有效任务，尚未确认排队')
       return result.task
@@ -955,7 +1025,7 @@ window.__ModuleLoader__.load({
         try{await gate.current.run('round',async()=>{const task=await requestManualRound(platform,{readLimit,replyLimit,bar},fetcher);if(alive.current){setLocalTask(task);await onActivity?.()}})}catch(error){if(alive.current)setNotice({text:error.message,error:true})}finally{if(alive.current)setBusy(false)}}
       const roundLimits=current?.round_limits??current?.target?.round_limits
       return card('手动刷一轮',fixedWindow?'到置顶的「'+NAMES[platform]+'」会话查看本轮进度和结果。':null,
-        h('details',null,h('summary',null,'只调整这一次'),hint('留空使用默认数量。'),platform==='tieba'?h(Field,{field:f('bar','指定贴吧','text','留空时从常逛的吧选择。指定的吧需要在允许名单里才能开新帖。'),value:bar,onChange:setBar,disabled:busy||occupied}):null,h(Field,{field:num('read_per_round','仅本轮浏览数量','1—30',{min:1,max:30}),value:readLimit,onChange:setReadLimit,disabled:busy||occupied}),h(Field,{field:num('reply_per_round','仅本轮最多评论数',platform==='tieba'?'0 表示不回帖。发新帖按吧名和发帖权限判断。':'0 表示只浏览。',{min:0,max:30}),value:replyLimit,onChange:setReplyLimit,disabled:busy||occupied})),
+        h('details',null,h('summary',null,'只调整这一次'),hint('留空使用默认数量。'),platform==='tieba'?h(Field,{field:f('bar','指定贴吧','text','留空时从常逛的吧选择。指定的吧需要在允许名单里才能开新帖。'),value:bar,onChange:setBar,disabled:busy||occupied}):null,h(Field,{field:num('read_per_round','仅本轮浏览数量','1—30',{min:1,max:30}),value:readLimit,onChange:setReadLimit,disabled:busy||occupied}),h(Field,{field:num('reply_per_round','仅本轮最多评论数',platform==='tieba'?'0 表示不回帖。发新帖按吧名和发帖权限判断。':'0 表示只浏览。',{min:0,max:platform==='tieba'?100:30}),value:replyLimit,onChange:setReplyLimit,disabled:busy||occupied})),
         h('div',{className:'oj3-actions'},button(busy?'正在排队…':occupied?taskState(current):promotable?'现在刷一轮':'刷一轮'+NAMES[platform],run,busy||occupied||!available,true)),
         current?h(TaskProgress,{task:current}):null,roundLimits?hint('本轮：浏览 '+roundLimits.read_per_round+' 条，最多评论 '+roundLimits.reply_per_round+' 条。'):null,!available?note('手动执行接口尚未就绪。'):null,blocked?note('当前限制：'+taskReason(blocked.reason)):null,current?.status==='blocked'?hint(taskReason(current.reason)):null,notice?note(notice.text,notice.error):null)
     }
@@ -997,10 +1067,11 @@ window.__ModuleLoader__.load({
       async function run(operation){if(gate.current.busy(operation))return;setBusy(old=>({...old,[operation]:true}));setNotices(old=>({...old,[operation]:null}));try{await gate.current.run(operation,async()=>{const result=await apiRequest('/platforms/'+platform+'/'+operation,{}, {fetcher});if(alive.current){setNotices(old=>({...old,[operation]:{text:operation==='check-private'?'待回复 '+(result.observed??0)+' 个对话，新消息 '+(result.queued??0)+' 条。':operation==='reconcile-today'?'今天核对 '+result.today+' 条，新增 '+result.queued+' 条，已回复 '+result.already_replied+' 条，待处理 '+result.pending+' 条，发送待确认 '+result.unknown_write+' 条，未找到 '+result.unresolved+' 条。'+(result.scan_complete?'':'还有内容未查完。'):(result.seeded?'已跳过旧回复。':'新回复：')+(result.queued??0)+' 条，待确认 '+(result.unresolved??0)+' 条。'}}));await onActivity?.();await onSaved?.()}})}catch(error){if(alive.current)setNotices(old=>({...old,[operation]:{text:error.message,error:true}}))}finally{if(alive.current)setBusy(old=>({...old,[operation]:false}))}}
       return card(platform==='tieba'?'消息回复':'消息回复',null,h('div',{className:'oj3-actions'},button(busy['check-inbox']?'正在检查评论…':'检查新回复',()=>run('check-inbox'),busy['check-inbox']||!available.check_inbox),platform==='tieba'?button(busy['check-private']?'正在检查私信…':'检查并回复私信',()=>run('check-private'),busy['check-private']||!available.check_private):button(busy['reconcile-today']?'正在补查…':'补回今天的评论',()=>run('reconcile-today'),busy['reconcile-today']||!available.reconcile_today,true)),Object.entries(busy).filter(([,value])=>value).map(([key])=>h(ProgressBar,{key,label:key==='check-inbox'?'检查新评论':key==='check-private'?'检查私信':'核对今日回复',active:true})),Object.entries(notices).filter(([,value])=>value).map(([key,value])=>h('div',{key},note(value.text,value.error))))
     }
-    function AccountBinding({platform,snapshot,onSaved,fetcher}){
+    function AccountBinding({platform,snapshot,onSaved,fetcher,readFailed=false}){
       const state=Array.isArray(snapshot.overview?.platforms)?snapshot.overview.platforms.find(row=>row.platform===platform):snapshot.overview?.platforms?.[platform]
       const [login,setLogin]=React.useState(null),[busy,setBusy]=React.useState(false),[notice,setNotice]=React.useState(null),gate=React.useRef(createOperationGate()),cookie=React.useRef(null),alive=useAlive()
-      const [qqProvider,setQQProvider]=React.useState(state?.transport?.provider??'onebot')
+      const [selectedProvider,setQQProvider]=React.useState(null)
+      const qqProvider=selectedProvider??state?.transport?.provider??snapshot.documents?.qq?.value?.qq?.transport?.provider??'onebot'
       React.useEffect(()=>()=>{if(cookie.current)cookie.current.value=''},[])
       const available=snapshot.capabilities?.authentication?.[platform]!==false
       async function operation(type,groupId){if(gate.current.busy('login'))return;setBusy(true);setNotice(null);try{await gate.current.run('login',async()=>{const result=await apiRequest('/platforms/'+platform+'/login',{operation:type,...(login?.login_id?{login_id:login.login_id}:{}),...(platform==='qq'?{provider:qqProvider}:{}),...(groupId?{group_id:groupId}:{})},{fetcher});if(!['waiting','confirmed','expired','cancelled','check_ended'].includes(result.status))throw new Error('登录接口未返回有效状态');if(alive.current){setLogin(result);if(result.status==='confirmed'){if(groupId)setNotice({text:'已允许这个群'});await onSaved?.()}}})}catch(error){if(alive.current)setNotice({text:error.message,error:true})}finally{if(alive.current)setBusy(false)}}
@@ -1022,7 +1093,26 @@ window.__ModuleLoader__.load({
       }
       async function resumeTieba(){if(gate.current.busy('login')||!available)return;setBusy(true);setNotice(null);try{await gate.current.run('login',async()=>{const result=await apiRequest('/platforms/tieba/resume',{official_check_completed:true},{fetcher});if(result.resumed!==true||result.old_actions_replayed!==false)throw new Error('官方状态尚未确认恢复');if(alive.current){setNotice({text:'已恢复使用'});await onSaved?.()}})}catch(error){if(alive.current)setNotice({text:error.message,error:true})}finally{if(alive.current)setBusy(false)}}
       async function inspectTieba(){if(gate.current.busy('login'))return;setBusy(true);setNotice(null);try{await gate.current.run('login',async()=>{const result=await apiRequest('/platforms/tieba/inspect-page',{}, {fetcher});if(alive.current){setNotice({text:result.readable?'贴吧网页正常':'贴吧网页暂时打不开',details:'HTTP '+result.http_status+' · 读取到 '+result.thread_count+' 条帖子。'+(result.detail??result.title??''),error:!result.readable});await onSaved?.()}})}catch(error){if(alive.current)setNotice({text:error.message,error:true})}finally{if(alive.current)setBusy(false)}}
-      const connected=state?.authenticated===true||state?.connected===true,attention=['verification_required','account_offline','account_mismatch','quota_exhausted','paused','inbox_error','inbox_partial'].includes(state?.status??state?.login_state),name=login?.account?.name??state?.account?.name??state?.account?.nickname??'',status=attention?platformLabel(state):connected?(platform==='qq'?'已连接':'已登录'):platformLabel(state)
+      async function openTiebaVideoBrowser(){
+        if(gate.current.busy('login'))return
+        setBusy(true);setNotice(null)
+        try{await gate.current.run('login',async()=>{
+          const result=await apiRequest('/platforms/tieba/open-video-browser',{},{fetcher})
+          if(result.opened!==true)throw new Error('视频发布浏览器还未打开')
+          if(alive.current)setNotice({text:'在新打开的贴吧网页登录与欧鲸鲸绑定相同的账号。'})
+        })}catch(error){if(alive.current)setNotice({text:error.message,error:true})}finally{if(alive.current)setBusy(false)}
+      }
+      const summary=snapshot.home_summary?.platforms?.[platform]
+      const display=state??(summary?.status==='pending'?null:summary)
+      const connected=display?.authenticated===true||display?.connected===true
+      const attention=['verification_required','account_offline','account_mismatch','quota_exhausted','paused','inbox_error','inbox_partial'].includes(display?.status??display?.login_state)
+      const name=login?.account?.name??state?.account?.name??state?.account?.nickname??''
+      let status=platformLabel(display)
+      if(connected&&!attention)status=platform==='qq'?'已连接':'已登录'
+      if(snapshot.deferred&&!state){
+        const progress=readFailed?'状态更新失败':'正在读取账号状态…'
+        status=display?status+' · '+progress:progress
+      }
       const heading=h('div',{className:'oj3-account-top'},h('div',{className:'oj3-account-status'},h('span',{className:'oj3-dot'+(attention?' oj3-dot-attention':connected?' oj3-dot-ready':''),'aria-hidden':true}),status),name?h('span',{className:'oj3-account-name'},name):null)
       const message=notice?h(React.Fragment,null,note(notice.text,notice.error),notice.details?h('details',{className:'oj3-details'},h('summary',null,'查看详细结果'),h('div',{className:'oj3-pre'},notice.details)):null):null
       if(platform==='qq'){
@@ -1047,6 +1137,10 @@ window.__ModuleLoader__.load({
         h('details',{className:'oj3-account-tools',open:state?.credential_configured===false},h('summary',null,'更新登录'),
           h('label',{className:'oj3-label'},'登录信息（Cookie）',h('input',{className:'oj3-field',type:'password',ref:cookie,'aria-label':'登录信息（Cookie）',autoComplete:'new-password',spellCheck:false,maxLength:65536,placeholder:'粘贴Cookie',disabled:busy||!available})),
           h('div',{className:'oj3-actions'},button(busy?'登录中…':'登录贴吧',importCookie,busy||!available,true))),
+        snapshot?.capabilities?.platform_actions?.tieba?.direct_video_upload?h('details',{className:'oj3-details'},h('summary',null,'视频发布'),
+          hint('使用当前绑定的贴吧账号，通过接口上传 MP4 并提交审核。')):snapshot?.capabilities?.platform_actions?.tieba?.open_video_browser?h('details',{className:'oj3-details'},h('summary',null,'视频发布'),
+          hint('首次使用需在专用 Edge 窗口登录同一个贴吧账号。视频帖审核期间可在贴吧网页查看进度。'),
+          h('div',{className:'oj3-actions'},button('打开视频发布浏览器',openTiebaVideoBrowser,busy))):null,
         h('details',{className:'oj3-details'},h('summary',null,'登录遇到问题'),state?.reason?hint(state.reason):null,h('div',{className:'oj3-actions'},button('完成验证后恢复',resumeTieba,busy||!available),button('检查贴吧网页',inspectTieba,busy||!snapshot?.capabilities?.platform_actions?.tieba?.inspect_page))),message)
       return card(NAMES[platform]+'账号',null,heading,
         state?.reason?note(state.reason,true):null,
@@ -1139,7 +1233,7 @@ window.__ModuleLoader__.load({
       }
       const usable=item=>['trial','active'].includes(item.value.status)
       const ordered=items&&[...items].sort((a,b)=>Number(usable(b))-Number(usable(a)))
-      return card('学习卡','大肥鱼在合适的场合参考已学到的用法，反馈用来记录这次用得怎么样。',!enabled?note(globalEnabled?'表达学习当前关闭，已有记录仍可查看。':'学习总开关当前关闭，已有记录仍可查看。'):null,
+      return card('学习卡','助手在合适的场合参考已学到的用法，反馈用来记录这次用得怎么样。',!enabled?note(globalEnabled?'表达学习当前关闭，已有记录仍可查看。':'学习总开关当前关闭，已有记录仍可查看。'):null,
         h('form',{className:'oj3-learning-toolbar',onSubmit:event=>{event.preventDefault();closeDetails();if(!busy)void load()}},
           h('div',{className:'oj3-learning-query'},h('label',{htmlFor:'oj3-learning-query'},'搜索学习卡'),h('input',{id:'oj3-learning-query',className:'oj3-field',value:query,onChange:event=>setQuery(event.target.value),placeholder:'输入卡名、含义或例句','aria-label':'找学过的表达'})),
           h('div',{className:'oj3-learning-filter'},h('label',{htmlFor:'oj3-learning-status'},'状态'),h('select',{id:'oj3-learning-status',className:'oj3-field',value:status,onChange:event=>{seq.current++;closeDetails();setStatus(event.target.value)},'aria-label':'筛选学习状态'},[['','全部状态'],['active','已采用'],['paused','已暂停'],['retired','已停用']].map(([value,label])=>h('option',{key:value,value},label)))),
@@ -1181,6 +1275,35 @@ window.__ModuleLoader__.load({
             h(ReplyLearningButton,{actionId:item.action_id,liked:true,fetcher,onChanged:changed,removeOnly:true}))):
             busy?hint('正在读取点赞列表…'):!error?hint('还没有点赞的回复。'):null):null)
     }
+    function TiebaLocalIgnore({document:doc,fetcher,onSaved,readOnly}){
+      const [uid,setUid]=React.useState(''),[busy,setBusy]=React.useState(false),[notice,setNotice]=React.useState(null)
+      const gate=React.useRef(createOperationGate()),alive=useAlive()
+      const ignored=[...new Set((doc?.value?.tieba?.reply_pauses??[]).filter(row=>row.until===8640000000000000).map(row=>row.actor_uid))]
+      const disabled=readOnly||busy||!doc
+      async function change(actor_uid,operation){
+        if(disabled||gate.current.busy('ignore'))return
+        setBusy(true);setNotice(null)
+        try{
+          const result=await gate.current.run('ignore',()=>apiRequest('/tieba/local-ignore',
+            {actor_uid,operation,expected_revision:doc.revision},{fetcher}))
+          if(!alive.current)return
+          await onSaved(result)
+          const counts=result.cancelled
+          if(operation==='ignore')setUid('')
+          setNotice({text:counts?'已在本地忽略 '+actor_uid+'，取消 '+counts.incoming+' 条来信和 '+counts.outgoing+' 条待发互动。':'已解除对 '+actor_uid+' 的本地忽略。'})
+        }catch(error){if(alive.current)setNotice({text:error.message,error:true})}
+        finally{if(alive.current)setBusy(false)}
+      }
+      return foldSettings('本地忽略名单',
+        hint('忽略该 UID 的评论、艾特和私信，同时取消排队中的互动。仅在插件内生效，不会加入贴吧黑名单。解除后只处理新消息。'),
+        h('label',{className:'oj3-form-row'},h('span',null,'贴吧 UID'),h('input',{className:'oj3-field',inputMode:'numeric',maxLength:30,
+          value:uid,disabled,placeholder:'填写数字 UID',onChange:event=>setUid(event.target.value.trim())})),
+        h('div',{className:'oj3-actions'},button('忽略并取消排队互动',()=>change(uid,'ignore'),disabled||!/^[1-9]\d{0,29}$/.test(uid),true)),
+        note(notice?.text,notice?.error),
+        !ignored.length?hint('暂无永久忽略的账号'):null,
+        ...ignored.map(id=>h('div',{className:'oj3-inline',key:id},h('span',null,'UID '+id),
+          button('解除忽略',()=>change(id,'restore'),disabled,false,{'aria-label':'解除忽略 '+id}))))
+    }
     function TiebaBlacklist({fetcher}){
       const [state,setState]=React.useState(null),[busy,setBusy]=React.useState(false),[error,setError]=React.useState('')
       const modes={confirm:'需要确认',auto:'自动拉黑',off:'关闭提议'}
@@ -1197,7 +1320,7 @@ window.__ModuleLoader__.load({
           h('summary',null,title(row)+' · '+(row.name||'贴吧用户')+'（'+row.actor_uid+'）'),
           h('p',null,row.reason),row.detail?hint(row.detail):null,hint('最近 '+row.interactions.length+' 条互动'),
           row.interactions.map(item=>h('div',{className:'oj3-task-result',key:item.direction+':'+item.post_id+':'+item.source_at},
-            hint((item.direction==='out'?'大肥鱼回复':'对方发言')+(item.source_at?' · '+new Date(item.source_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'')),h('p',null,item.text),
+            hint((item.direction==='out'?'助手回复':'对方发言')+(item.source_at?' · '+new Date(item.source_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'')),h('p',null,item.text),
             item.thread_id?h('a',{href:'https://tieba.baidu.com/p/'+item.thread_id+(item.post_id?'?pid='+item.post_id+'#'+item.post_id:''),target:'_blank',rel:'noreferrer'},'查看原帖'):null)),
           h('div',{className:'oj3-actions'},['unknown','submitting'].includes(row.sync)?button('核对贴吧状态',()=>edit(row,'recheck'),busy):row.status==='pending'?[button('确认拉黑',()=>edit(row,'approve'),busy,true,{key:'approve'}),button('拒绝',()=>edit(row,'reject'),busy,false,{key:'reject'})]:button('解除拉黑',()=>edit(row,'unblock'),busy)))))
     }
@@ -1399,10 +1522,12 @@ window.__ModuleLoader__.load({
           renderTarget(item.target),hint(moderationStatusLabels[item.status]??'状态待核对'),item.detail?hint(item.detail):null))):null)
     }
     function TiebaAtmosphere({snapshot,fetcher}){
+      const [corpus,setCorpus]=React.useState([])
       const [items,setItems]=React.useState(null),[detail,setDetail]=React.useState(null),[busy,setBusy]=React.useState(false),[error,setError]=React.useState(''),alive=useAlive(),seq=React.useRef(0),available=snapshot.capabilities?.platform_actions?.tieba?.atmosphere===true
-      async function load(bar){const current=++seq.current;setBusy(true);setError('');try{const value=await apiRequest('/tieba/atmosphere'+(bar?'?bar='+encodeURIComponent(bar):''),undefined,{fetcher});if(alive.current&&current===seq.current){if(bar)setDetail(value);else{if(!Array.isArray(value.items))throw Error('吧内参考尚未返回有效列表');setItems(value.items);setDetail(null)}}}catch(error){if(alive.current&&current===seq.current)setError(error.message)}finally{if(alive.current&&current===seq.current)setBusy(false)}}
+      async function load(bar){const current=++seq.current;setBusy(true);setError('');try{const value=await apiRequest('/tieba/atmosphere'+(bar?'?bar='+encodeURIComponent(bar):''),undefined,{fetcher});if(alive.current&&current===seq.current){if(bar)setDetail(value);else{if(!Array.isArray(value.items))throw Error('吧内参考尚未返回有效列表');setItems(value.items);setCorpus(value.corpus??[]);setDetail(null)}}}catch(error){if(alive.current&&current===seq.current)setError(error.message)}finally{if(alive.current&&current===seq.current)setBusy(false)}}
       return card('各吧的参考','来自实际读到的公开内容，当前帖子和场景优先，样本少时不猜全吧口气。',
         button(busy?'读取吧内参考…':items?'刷新各吧样本':'查看各吧样本',()=>load(),busy||!available),!available?hint('当前实例暂时无法读取吧内参考。'):null,error?note(error,true):null,
+        corpus.length?h('div',{className:'oj3-stack'},h('strong',null,'独立对话语料'),corpus.map(row=>h('div',{key:row.bar,className:'oj3-note'},h('strong',null,row.bar+'吧'),hint(row.count+' 组对话 · '+row.threads+' 个帖子'+(row.updated?' · '+dateText(row.updated):'')),row.state==='ready'?null:hint(({waiting:'等待后台采样',retry:'读取未完成，将自动重试',disabled:'学习已关闭'})[row.state])))):null,
         items?items.length?h('div',{className:'oj3-stack'},items.map(row=>h('article',{key:row.bar,className:'oj3-note'},h('div',{className:'oj3-inline'},h('strong',null,row.bar.replace(/吧$/,'')+'吧'),h('span',{className:'oj3-badge'},row.qualified?'有跨帖样本':'样本不足')),hint(row.thread_count+' 帖 · '+row.author_count+' 位作者 · '+row.sample_count+' 条参考'),hint('最近观察：'+dateText(row.updated_at)),button('看这吧的样本',()=>load(row.bar),busy)))):hint('还没有合格的阅读样本，正常读帖时会逐步积累。'):null,
         detail?h('div',{className:'oj3-note'},h('h4',null,detail.bar+' · 少量公开样本'),hint(detail.qualified?'仅作语气和接话方式参考，不代表全吧所有人。':'尚不足以形成跨帖参考，先按当前帖子正常回应。'),detail.samples?.map((row,index)=>h('div',{key:row.evidence_id+':'+index,className:'oj3-note'},hint(({help:'求助或解答',discussion:'讨论',banter:'轻松接话',other:'其他语境'})[row.scene]),h('div',{className:'oj3-pre'},row.text),resultUrl(row.ref)?h('a',{href:row.ref,target:'_blank',rel:'noreferrer'},'查看原帖'):null))):null)
     }
@@ -1415,21 +1540,21 @@ window.__ModuleLoader__.load({
     function peopleSummaryStatus(summary,{busy=false,available=true}={}){
       if(busy||summary?.status==='running')return '后台正在更新，已有结果仍可查看。'
       if(summary?.status==='queued')return '正在等待后台整理，已有结果仍可查看。'
-      if(summary?.status==='ready')return dateText(summary.generated_at)?'大肥鱼整理于 '+dateText(summary.generated_at):'由大肥鱼根据现有互动整理。'
-      if(summary?.status==='stale')return summary.generated_at?'显示上次保存的结果；可以点“重新总结”让大肥鱼更新。':'有新互动，等待后台整理。'
-      if(summary?.status==='missing')return available?'后台尚未完成这位熟人的整理，也可以点“重新总结”。':'还没有大肥鱼写的总结，当前暂时无法启动整理。'
-      if(summary?.status==='blocked'){const reason=typeof summary.reason==='string'?summary.reason:'';if(/格式不完整|已超时/.test(reason))return reason;const code=/费用|money/i.test(reason)?'money_budget':/预算|额度|token/i.test(reason)?'budget':/时段|谷时|峰时|peak|valley/i.test(reason)?'valley':/关闭|停用/.test(reason)?'disabled':/(?:没有|不足|不够).*(?:互动|来源|材料|证据)|(?:互动|来源|材料|证据).*(?:不足|不够)/.test(reason)?'no_sources':/资料.*变|来源.*变/.test(reason)?'source_changed':reason;return ({budget:'额度暂时不足，稍后再让大肥鱼整理。',token_budget:'额度暂时不足，稍后再让大肥鱼整理。',money_budget:'费用额度暂时不足，稍后再整理。',peak:'正在等待可整理的时段。',valley:'正在等待可整理的时段。',outside_valley:'正在等待可整理的时段。',disabled:'整理功能当前已关闭。',no_sources:'暂时还没有足够的互动可供总结。',source_changed:'资料有变化，需要重新整理。',failed:'这次暂时没能整理好，可以稍后再试。'})[code]??'这次暂时没法整理，可以稍后再试。'}
-      return '暂时无法让大肥鱼整理总结。'
+      if(summary?.status==='ready')return dateText(summary.generated_at)?'助手整理于 '+dateText(summary.generated_at):'由助手根据现有互动整理。'
+      if(summary?.status==='stale')return summary.generated_at?'显示上次保存的结果；可以点“重新总结”让助手更新。':'有新互动，等待后台整理。'
+      if(summary?.status==='missing')return available?'后台尚未完成这位熟人的整理，也可以点“重新总结”。':'还没有助手写的总结，当前暂时无法启动整理。'
+      if(summary?.status==='blocked'){const reason=typeof summary.reason==='string'?summary.reason:'';if(/格式不完整|已超时/.test(reason))return reason;const code=/费用|money/i.test(reason)?'money_budget':/预算|额度|token/i.test(reason)?'budget':/时段|谷时|峰时|peak|valley/i.test(reason)?'valley':/关闭|停用/.test(reason)?'disabled':/(?:没有|不足|不够).*(?:互动|来源|材料|证据)|(?:互动|来源|材料|证据).*(?:不足|不够)/.test(reason)?'no_sources':/资料.*变|来源.*变/.test(reason)?'source_changed':reason;return ({budget:'额度暂时不足，稍后再让助手整理。',token_budget:'额度暂时不足，稍后再让助手整理。',money_budget:'费用额度暂时不足，稍后再整理。',peak:'正在等待可整理的时段。',valley:'正在等待可整理的时段。',outside_valley:'正在等待可整理的时段。',disabled:'整理功能当前已关闭。',no_sources:'暂时还没有足够的互动可供总结。',source_changed:'资料有变化，需要重新整理。',failed:'这次暂时没能整理好，可以稍后再试。'})[code]??'这次暂时没法整理，可以稍后再试。'}
+      return '暂时无法让助手整理总结。'
     }
     function PeopleDetail({detail,onRead,source,sourceBusy=false,sourceError='',summaryBusy=false,summaryAvailable=true}){
-      const verification=row=>({companion_summary:'大肥鱼根据互动写的总结',companion_judgment:'大肥鱼的主观判断',source_record:'有来源的记忆',historical_unverified:'历史印象，未重新核验',confirmed_receipt:'已确认发表'})[row.verification]??'依据尚待核验'
+      const verification=row=>({companion_summary:'助手根据互动写的总结',companion_judgment:'助手的主观判断',source_record:'有来源的记忆',historical_unverified:'历史印象，未重新核验',confirmed_receipt:'已确认发表'})[row.verification]??'依据尚待核验'
       const sources=row=>{const valid=(Array.isArray(row.sources)?row.sources:[]).filter(value=>value&&['memory','evidence','journal'].includes(value.kind)&&typeof value.id==='string'&&value.id),refs=[...new Map(valid.map(value=>[value.kind+':'+value.id,value])).values()],url=resultUrl(row.source_ref);return h('details',{className:'oj3-details'},h('summary',null,'查看依据'),hint(verification(row)),refs.map((ref,index)=>h('div',{key:ref.kind+':'+ref.id},hint(({memory:'已保存的记忆',evidence:'原始互动记录',journal:'历史记录'})[ref.kind]),button(ref.kind==='journal'?'读取历史记录':'读取依据 '+(index+1),()=>onRead?.(ref.id,ref.kind),sourceBusy||!onRead))),url?h('a',{href:url,target:'_blank',rel:'noreferrer noopener'},'查看原帖'):null,!refs.length&&!url?hint(row.verification==='historical_unverified'?'来自历史记录，暂时没有可读取的原文。':'暂时没有可读取的原文。'):null)}
       if(detail?.found===false)return hint('还没有这个人的可核对资料。')
       if(!detail)return null
       if(!detail.cached&&detail.summary?.status!=='ready')return hint(peopleSummaryStatus(detail.summary,{busy:summaryBusy,available:summaryAvailable}))
       return h('div',{className:'oj3-stack'},hint(peopleSummaryStatus(detail.summary)),
         h('section',null,h('h4',null,'我的印象'),detail.impressions.length?detail.impressions.slice(0,3).map(row=>h('article',{key:row.id,className:'oj3-note'},h('div',{className:'oj3-inline'},row.label?h('strong',null,row.label):null,hint([NAMES[row.platform]??'',dateText(row.at)].filter(Boolean).join(' · '))),h('div',{className:'oj3-pre'},row.text),sources(row))):hint('暂时还没有形成对这个人的印象。')),
-        h('section',null,h('h4',null,'我记得的近期互动'),detail.recent_events.length?detail.recent_events.slice(0,3).map(row=>h('article',{key:row.id,className:'oj3-note'},h('div',{className:'oj3-inline'},h('strong',null,row.label??({counterpart:'对方说',companion:'大肥鱼回复',memory:'记着的事'})[row.author]??'互动记录'),hint((NAMES[row.platform]??'')+(dateText(row.occurred_at)?' · '+dateText(row.occurred_at):' · 时间未记录'))),h('div',{className:'oj3-pre'},row.text),sources(row))):hint('还没有可核对的近期互动记录。')),
+        h('section',null,h('h4',null,'我记得的近期互动'),detail.recent_events.length?detail.recent_events.slice(0,3).map(row=>h('article',{key:row.id,className:'oj3-note'},h('div',{className:'oj3-inline'},h('strong',null,row.label??({counterpart:'对方说',companion:'助手回复',memory:'记着的事'})[row.author]??'互动记录'),hint((NAMES[row.platform]??'')+(dateText(row.occurred_at)?' · '+dateText(row.occurred_at):' · 时间未记录'))),h('div',{className:'oj3-pre'},row.text),sources(row))):hint('还没有可核对的近期互动记录。')),
         sourceError?note(sourceError,true):null,sourceBusy?hint('正在读取依据…'):null,source?h('section',{className:'oj3-note'},h('h4',null,({memory:'记忆依据原文',evidence:'互动依据原文',journal:'历史记录原文'})[source.kind]??'依据原文'),h('pre',{className:'oj3-pre'},source.text??source.content??''),Number.isSafeInteger(source.next_offset)&&source.next_offset>source.offset?button('继续看依据',()=>onRead?.(source.id,source.kind,source.next_offset),sourceBusy||!onRead):null):null)
     }
     function People({fetcher,sharing,detailsAvailable=true,summaryAvailable=true}){
@@ -1444,7 +1569,7 @@ window.__ModuleLoader__.load({
       async function readDetailWithTimeout(id){let timer;try{return await Promise.race([apiRequest('/people/detail?entity_id='+encodeURIComponent(id)+'&event_limit=3',undefined,{fetcher}),new Promise((_,reject)=>{timer=window.setTimeout(()=>reject(new Error('读取超时，请稍后重试。')),15000)})])}finally{window.clearTimeout(timer)}}
       async function fetchDetail(id,{version=view.current,loading=false}={}){if(!sameView(id,version))return;const request=++detailSeq.current;if(loading)setDetailBusy(true);try{const result=await readDetailWithTimeout(id);if(result.found!==false&&(result.person?.id!==id||!Array.isArray(result.impressions)||!Array.isArray(result.recent_events)||[...result.impressions,...result.recent_events].some(row=>!row||typeof row.id!=='string'||typeof row.text!=='string')))throw new Error('熟人详情与当前人物不一致，请重试');if(sameView(id,version)&&request===detailSeq.current){const fingerprint=JSON.stringify([id,result.summary?.status,result.summary?.generated_at,result.summary?.task_id]);if(result.summary?.status!=='ready'||summaryVersion.current!==fingerprint)clearSource();summaryVersion.current=fingerprint;setDetail(result);setDetailError('')}}catch(error){if(sameView(id,version)&&request===detailSeq.current)setDetailError(error.message)}finally{if(sameView(id,version)&&request===detailSeq.current)setDetailBusy(false)}}
       async function readPerson(id){if(!detailsAvailable)return;if(selectedRef.current===id){clearDetail();return}clearDetail();selectedRef.current=id;setSelected(id);await fetchDetail(id,{version:view.current,loading:true})}
-      async function summarize(id,force=false,version=view.current){if(!summaryAccess.current||!sameView(id,version))return;setSummaryBusy(true);setSummaryError('');clearSource();const active=summaryFlights.current.get(id),work=active??Promise.resolve().then(()=>summaryAccess.current&&sameView(id,version)?apiRequest('/people/summarize',{entity_id:id,force},{fetcher}):{entity_id:id,status:'unavailable'});if(!active)summaryFlights.current.set(id,work);try{const result=await work;if(result.entity_id!==undefined&&result.entity_id!==id)throw new Error('总结任务与当前人物不一致，请重试');if(sameView(id,version)){await fetchDetail(id,{version});const state=result.summary??result;if(['blocked','unavailable'].includes(state.status))setSummaryError(peopleSummaryStatus(state))}}catch(error){if(sameView(id,version))setSummaryError(/[\u3400-\u9fff]/.test(error.message??'')?error.message:'这次暂时无法让大肥鱼整理，请稍后再试。')}finally{if(summaryFlights.current.get(id)===work)summaryFlights.current.delete(id);if(sameView(id,version))setSummaryBusy(false)}}
+      async function summarize(id,force=false,version=view.current){if(!summaryAccess.current||!sameView(id,version))return;setSummaryBusy(true);setSummaryError('');clearSource();const active=summaryFlights.current.get(id),work=active??Promise.resolve().then(()=>summaryAccess.current&&sameView(id,version)?apiRequest('/people/summarize',{entity_id:id,force},{fetcher}):{entity_id:id,status:'unavailable'});if(!active)summaryFlights.current.set(id,work);try{const result=await work;if(result.entity_id!==undefined&&result.entity_id!==id)throw new Error('总结任务与当前人物不一致，请重试');if(sameView(id,version)){await fetchDetail(id,{version});const state=result.summary??result;if(['blocked','unavailable'].includes(state.status))setSummaryError(peopleSummaryStatus(state))}}catch(error){if(sameView(id,version))setSummaryError(/[\u3400-\u9fff]/.test(error.message??'')?error.message:'这次暂时无法让助手整理，请稍后再试。')}finally{if(summaryFlights.current.get(id)===work)summaryFlights.current.delete(id);if(sameView(id,version))setSummaryBusy(false)}}
       React.useEffect(()=>{if(!detailsAvailable||!summaryAvailable||!selected||!['missing','stale','queued','running'].includes(detail?.summary?.status))return;const id=selected,version=view.current;let stopped=false;const timer=window.setInterval(()=>{if(stopped||!sameView(id,version)||pollFlight.current)return;const work=fetchDetail(id,{version});pollFlight.current=work;Promise.resolve(work).finally(()=>{if(pollFlight.current===work)pollFlight.current=null})},['queued','running'].includes(detail.summary.status)?4000:15000);return()=>{stopped=true;window.clearInterval(timer)}},[selected,detail,detailsAvailable,summaryAvailable])
       async function readSource(id,kind,offset=0){const person=selectedRef.current,version=view.current,fingerprint=summaryVersion.current,request=++sourceSeq.current;if(!person||(!detail?.cached&&detail?.summary?.status!=='ready')||summaryBusy||!['memory','evidence','journal'].includes(kind)||typeof id!=='string'||!id)return;setSource(null);setSourceBusy(true);setSourceError('');try{const params=new URLSearchParams({entity_id:person,kind,id,offset:String(offset),max_chars:'1200'}),result=await apiRequest('/people/source?'+params,undefined,{fetcher});if(result.found!==true){if(sameView(person,version)&&request===sourceSeq.current){setDetail(null);summaryVersion.current='';await fetchDetail(person,{version})}throw new Error('这条依据暂时无法读取')}if(result.entity_id!==person||result.id!==id||result.kind!==kind||!Number.isSafeInteger(result.offset)||result.offset<0||result.offset>offset||offset-result.offset>1||result.redacted!==true||typeof result.text!=='string')throw new Error('依据与当前人物不一致，请重试');if(sameView(person,version)&&request===sourceSeq.current&&summaryVersion.current===fingerprint)setSource(result)}catch(error){if(sameView(person,version)&&request===sourceSeq.current)setSourceError(error.message)}finally{if(sameView(person,version)&&request===sourceSeq.current)setSourceBusy(false)}}
       const inProgress=summaryBusy||['queued','running'].includes(detail?.summary?.status)
@@ -1611,8 +1736,27 @@ window.__ModuleLoader__.load({
         foldSettings('状态详情',reason?h('div',null,h('strong',null,'心情原因'),hint(reason)):null,h(HormoneState,{state:hormone,showPrimary:false})),
         foldSettings('详细设置',moodForm,hormoneForm))
     }
+    // Renderer-local samples contain timing only. Two frame callbacks give
+    // the committed view a paint opportunity before recording completion.
+    const viewSamples={open:[],overview:[],persona:[]}
+    const viewNow=()=>window.performance?.now?.()??Date.now()
+    function recordView(kind,ms){
+      const samples=viewSamples[kind]
+      if(samples.length===64)samples.shift()
+      samples.push(ms)
+    }
+    function ViewTimingDetails({timing}){
+      return h(React.Fragment,null,timing?hint('本次读取（毫秒）  重试前耗时 '+timing.prior+'，到达服务前 '+timing.wait+'，服务处理 '+timing.service+'，返回和解析 '+timing.receive):null,
+        ...Object.entries(viewSamples).map(([kind,samples])=>{
+        if(!samples.length)return null
+        const times=samples.filter(Number.isFinite).sort((a,b)=>a-b)
+        const p95=times.length?Math.ceil(times[Math.ceil(times.length*.95)-1])+' ms':'—'
+        return hint(({open:'设置打开',overview:'切至首页',persona:'切至人设'})[kind]+'到绘制 P95 '+p95+'（'+samples.length+' 次，失败 '+(samples.length-times.length)+' 次）')
+      }))
+    }
     function Overview({snapshot,activity,onOpenPlatform,onNavigate}){
-      const budget=activity?.budget??snapshot.overview?.budget??{},mood=moodSnapshot(snapshot),used=budget.known_tokens??budget.tokens??budget.used??budget.used_tokens
+      const [details,setDetails]=React.useState(false)
+      const home=snapshot.home_summary,budget=home?.budget??activity?.budget??snapshot.overview?.budget??{},mood=moodSnapshot(snapshot),used=budget.known_tokens??budget.tokens??budget.used??budget.used_tokens
       const availablePlatforms=['bilibili','tieba','qq'].filter(platform=>platformAvailable(snapshot.modules,platform))
       return h('div',{className:'oj3-overview-grid'},
         h('div',{className:'oj3-overview-quick'},card('常用入口',null,h('div',{className:'oj3-quick-links'},
@@ -1623,12 +1767,13 @@ window.__ModuleLoader__.load({
           stat('已用 Token',used),stat('主动活动次数',budget.autonomous_wakes),stat('心情',mood.enabled?stateNumber(mood.value??mood.mood):'已关闭')),
           h('div',{className:'oj3-quick-links'},button('查看用量',()=>onNavigate('activity','budget')),button('心情与状态',()=>onNavigate('persona','state'))))),
         availablePlatforms.length?h('div',{className:'oj3-overview-connections'},card('平台连接',null,h('div',{className:'oj3-status-list'},availablePlatforms.map(platform=>{
-          const state=Array.isArray(snapshot.overview?.platforms)?snapshot.overview.platforms.find(row=>row.platform===platform):snapshot.overview?.platforms?.[platform]
+          const states=home?.platforms??snapshot.overview?.platforms
+          const state=Array.isArray(states)?states.find(row=>row.platform===platform):states?.[platform]
           return h('div',{key:platform,className:'oj3-row oj3-platform-row'},h('strong',null,NAMES[platform]),
             h('div',{className:'oj3-platform-state'},platformLabel(state)),button('设置',()=>onOpenPlatform(platform)))
-        })),h('details',{className:'oj3-details'},h('summary',null,'运行详情'),availablePlatforms.map(platform=>{
-          const lane=activity?.concurrency?.platforms?.[platform]
-          return lane?hint(NAMES[platform]+'：处理 '+lane.models+' / '+activity.concurrency.model_limit_per_platform+'，发送 '+lane.publications+' / '+activity.concurrency.publication_limit_per_platform):null
+        })),h('details',{className:'oj3-details',onToggle:event=>setDetails(event.currentTarget.open)},h('summary',null,'运行详情'),details?h(ViewTimingDetails,{timing:snapshot.openTiming}):null,availablePlatforms.map(platform=>{
+          const concurrency=home?.concurrency??activity?.concurrency,lane=concurrency?.platforms?.[platform]
+          return lane?hint(NAMES[platform]+'：处理 '+lane.models+' / '+concurrency.model_limit_per_platform+'，发送 '+lane.publications+' / '+concurrency.publication_limit_per_platform):null
         })))):null)
     }
     const galleryAssetId=id=>typeof id==='string'&&/^asset:[a-f0-9]{64}$/.test(id)
@@ -1712,15 +1857,16 @@ window.__ModuleLoader__.load({
     }
 
     const moduleStatus={enabled:['已启用','success'],disabled:['未启用','neutral'],not_installed:['未安装','neutral'],unavailable:['状态未确认','warning']}
-    const moduleOperations={not_installed:[['install','安装']],disabled:[['enable','启用'],['uninstall','卸载']],enabled:[['disable','停用']]}
+    const moduleOperations={not_installed:['install','安装'],enabled:['uninstall','卸载']}
     const isManagedModule=row=>row?.kind==='managed'&&Number.isSafeInteger(row.revision)&&row.revision>=0&&Object.hasOwn(moduleStatus,row.status)
     const moduleRow=(modules,id)=>Array.isArray(modules)?modules.find(row=>row?.id===id):undefined
-    const installedModule=row=>isManagedModule(row)&&['enabled','disabled'].includes(row.status)&&row.installed!==false
-    const enabledModule=row=>installedModule(row)&&row.status==='enabled'&&row.enabled!==false
+    const installedModule=row=>isManagedModule(row)&&row.status==='enabled'&&row.installed!==false&&row.enabled!==false
     const nestedTiebaModeration=row=>row?.id==='tieba_moderation'&&row.parent_id==='tieba'&&isManagedModule(row)
+    const tiebaModerationAvailable=(tieba,moderation)=>installedModule(tieba)&&tieba.active!==false&&
+      nestedTiebaModeration(moderation)&&installedModule(moderation)&&moderation.active===true
     function platformAvailable(modules,id){
       const row=moduleRow(modules,id)
-      return row?.kind!=='managed'||enabledModule(row)
+      return row?.kind!=='managed'||installedModule(row)
     }
     function mergeModuleRows(previous,next){
       if(!Array.isArray(next))return previous
@@ -1731,7 +1877,7 @@ window.__ModuleLoader__.load({
     }
     const pluginReleaseUrl=/^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/releases\/latest$/
     const pluginPackageName=/^[a-z0-9][a-z0-9._-]*$/
-    const workflowSwitches=[['enabled','工作流总开关'],['qq','QQ 来信'],['bilibili','B站来信'],['tieba','贴吧来信'],['activity','自主活动']]
+    const workflowSwitches=[['enabled','工作流总开关'],['qq','QQ 来信'],['bilibili','B站来信'],['tieba','贴吧来信'],['activity','自主活动'],['offline_tools','自动启用纯离线自建工具']]
     const validWorkflowControl=value=>Number.isSafeInteger(value?.revision)&&value.revision>=0&&
       typeof value.enabled==='boolean'&&typeof value.active==='boolean'
     function WorkflowControls({control,modules,fetcher,onControlSaved,onRefresh}){
@@ -1762,13 +1908,14 @@ window.__ModuleLoader__.load({
         })
       }
       const controls=workflowSwitches.flatMap(([key,label])=>{
-        const state=key==='enabled'?control:control.channels?.[key]
+        const state=key==='enabled'?control:key==='offline_tools'?control.offline_tools:control.channels?.[key]
         if(typeof state?.enabled!=='boolean'||typeof state.active!=='boolean')return []
         const blocked=!platformAvailable(modules,key)
         const range=key==='tieba'?({all:'全帖',fixed:'指定帖'})[state.scope]:null
         const since=key!=='enabled'&&(typeof state.since==='string'||Number.isSafeInteger(state.since)&&state.since>0)?dateText(state.since):''
-        const detail=['配置'+(state.enabled?'已开启':'已关闭'),blocked?'请先启用对应渠道模块':state.active?'当前已生效':'当前未生效',
-          range?'范围：'+range:null,since?'接管起点：'+since:null].filter(Boolean).join(' · ')
+        const detail=['配置'+(state.enabled?'已开启':'已关闭'),blocked?'请先安装对应渠道模块':state.active?'当前已生效':'当前未生效',
+          range?'范围：'+range:null,since?'接管起点：'+since:null,
+          key==='offline_tools'?'仅适用于此后验证通过且未申请读取资料、联网或保存结果的工具':null].filter(Boolean).join(' · ')
         return [h(Field,{key,field:bool('workflow_control.'+key,label),value:state.enabled,detail,
           disabled:blocked||busy||control.editable!==true||!onControlSaved,onChange:blocked?undefined:value=>save(key,value)})]
       })
@@ -1810,6 +1957,8 @@ window.__ModuleLoader__.load({
             return h('li',{key:tool.id,className:'oj3-row oj3-module-row'},
               h('div',{className:'oj3-module-description'},h('strong',null,tool.name),
                 hint([label,typeof tool.description==='string'?tool.description:null].filter(Boolean).join(' · ')),
+                Array.isArray(tool.requested_permissions)&&tool.requested_permissions.length?h('ul',null,tool.requested_permissions.map(permission=>h('li',{key:permission},permission))):null,
+                typeof tool.result_asset_id==='string'?hint(h(React.Fragment,null,'最近保存的私有结果 ',h('code',null,tool.result_asset_id))):null,
                 hint([created?'创建 '+created:null,expires?'到期 '+expires:null].filter(Boolean).join(' · ')),
                 approvals?hint(h(React.Fragment,null,'请在已绑定的延期提醒会话发送其中一条指令。',
                   h('br'),h('code',null,'允许启用工具 '+tool.id),h('br'),h('code',null,'拒绝启用工具 '+tool.id))):null),
@@ -1831,7 +1980,7 @@ window.__ModuleLoader__.load({
           try{
             const result=await apiRequest('/modules',{id:row.id,operation,expected_revision:row.revision},{fetcher})
             const saved=moduleRow(result.modules,row.id)
-            const expectedStatus={install:'disabled',enable:'enabled',disable:'disabled',uninstall:'not_installed'}[operation]
+            const expectedStatus=operation==='install'?'enabled':'not_installed'
             if(!isManagedModule(saved)||saved.revision<row.revision||saved.status!==expectedStatus)throw Error('未能核对模块状态，请刷新。')
             onModulesSaved(result.modules)
             if(alive.current)setNotice({message:row.title+'已'+label})
@@ -1856,13 +2005,15 @@ window.__ModuleLoader__.load({
         [title,rows.filter(row=>row.kind===kind&&!nestedTiebaModeration(row))]).filter(([,group])=>group.length)
       const hasControls=validWorkflowControl(workflowControl)
       function renderRow(row){
-        const state=Object.hasOwn(moduleStatus,row.status)?row.status:'unavailable'
+        const managed=isManagedModule(row),optional=row.kind==='optional'
+        const state=managed&&row.status==='disabled'?'not_installed':Object.hasOwn(moduleStatus,row.status)?row.status:'unavailable'
         const [status,tone]=row.id==='workflow'&&hasControls
           ?workflowControl.active?moduleStatus.enabled:workflowControl.enabled?['未生效','pending']:moduleStatus.disabled
           :moduleStatus[state]
         const [section,page,subpage]=typeof row.section==='string'?row.section.split('/'):[]
         const destination=NAV.find(([id])=>id===section)?.[2].find(([id])=>id===page)
-        const managed=isManagedModule(row),optional=row.kind==='optional',installed=['enabled','disabled'].includes(state)
+        const installed=['enabled','disabled'].includes(state)
+        const [operation,label]=managed?moduleOperations[state]??[]:[]
         const hasBundle=optional&&installed&&typeof row.package_name==='string'&&pluginPackageName.test(row.package_name)&&typeof pluginNavigation?.openBundle==='function'
         const hasList=optional&&!hasBundle&&typeof pluginNavigation?.openList==='function'
         const release=optional&&state==='not_installed'&&typeof row.release_url==='string'&&pluginReleaseUrl.test(row.release_url)?row.release_url:null
@@ -1871,8 +2022,10 @@ window.__ModuleLoader__.load({
         const scopeTools=toolScope?toolCatalog?.filter(tool=>tool.module===toolScope):null
         const showTools=!!scopeTools&&(toolScope==='general'||(managed?installedModule(row):installed)||scopeTools.length>0)
         const showChild=showModeration||showTools,open=expanded[row.id]===true,childrenId=childListId+'-'+row.id
+        const canOpen=row===moderation?tiebaModerationAvailable(tieba,row):!managed||installedModule(row)
         const childInactive=row===moderation&&state==='enabled'&&row.active===false
-        const location=childInactive?(enabledModule(tieba)&&tieba.active!==false?'当前未生效。':'贴吧已暂停，吧务管理当前未生效。'):optional?({
+        const statusText=managed&&state==='enabled'?'已安装':optional&&installed?'已安装 · '+status:status
+        const location=childInactive?(tieba?.active!==false?'当前未生效。':'贴吧已暂停，吧务管理当前未生效。'):optional?({
           enabled:row.settings_label?'DSH 设置 → '+row.settings_label:'在 DSH 设置中打开该插件。',
           disabled:'可在 DSH 的「插件」页面启用。',
           not_installed:'在 DSH 的「插件 → 添加插件」中填入发布页的 .tgz 安装包链接。',
@@ -1882,11 +2035,11 @@ window.__ModuleLoader__.load({
           h('div',{className:'oj3-module-summary'},
             h('div',{className:'oj3-module-description'},h('h4',null,row.title),hint(row.description),hint(location)),
             h('div',{className:'oj3-inline oj3-module-actions'},
-              h('span',{className:'oj3-badge oj3-activity-state','data-tone':childInactive?'pending':tone},(optional||managed)&&installed?'已安装 · '+status:status),
-              destination&&!optional&&(!managed||(row.id==='appearance'?enabledModule(row):installedModule(row)))?
+              h('span',{className:'oj3-badge oj3-activity-state','data-tone':childInactive?'pending':tone},statusText),
+              destination&&!optional&&canOpen?
                 button('打开'+(row===moderation?'吧务管理':destination[1]),()=>row===moderation?onNavigate(section,page,subpage):onNavigate(section,page)):null,
-              managed&&(moduleOperations[state]??[]).map(([operation,label])=>button(label,()=>mutate(row,operation,label),
-                row.editable!==true||pending!==null||!onModulesSaved,operation==='install'||operation==='enable',{key:operation,'aria-label':label+row.title})),
+              operation?button(label,()=>mutate(row,operation,label),row.editable!==true||pending!==null||!onModulesSaved,
+                operation==='install',{'aria-label':label+row.title}):null,
               hasBundle?button('查看插件',()=>{closeSettings?.();pluginNavigation.openBundle(row.package_name)}):null,
               hasList?button('打开插件管理',()=>{closeSettings?.();pluginNavigation.openList()}):null,
               release?h('a',{className:'oj3-btn oj3-module-link',href:release,target:'_blank',rel:'noopener noreferrer','aria-label':'查看'+row.title+'安装包'},'查看安装包'):null)),
@@ -1970,24 +2123,22 @@ window.__ModuleLoader__.load({
       const first=NAV.find(row=>row[0]===initialSection)??NAV[0]
       const requestedPage=first[0]==='persona'&&['mood','hormone'].includes(initialPage)?'state':initialPage
       const firstPage=first[2].some(row=>row[0]===requestedPage)?requestedPage:first[2][0][0]
-      const [section,setSection]=React.useState(first[0]),[requested,setPage]=React.useState(firstPage),[snapshot,setSnapshot]=React.useState(initialSnapshot),[activity,setActivity]=React.useState(initialSnapshot?.activity??null),[error,setError]=React.useState(''),[loading,setLoading]=React.useState(!initialSnapshot)
+      const [section,setSection]=React.useState(first[0]),[requested,setPage]=React.useState(firstPage)
+      const [snapshot,setSnapshot]=React.useState(()=>initialSnapshot??(!fetcher&&first[0]==='overview'?homePreview:null))
+      const [activity,setActivity]=React.useState(initialSnapshot?.activity??null),[error,setError]=React.useState(''),[loading,setLoading]=React.useState(!initialSnapshot)
+      const showingPreview=!!snapshot&&!initialSnapshot&&snapshot.loadSeq===undefined
       const [selectedTheme,setTheme]=React.useState(readAppearance),[bootAppearance]=React.useState(cachedAppearanceModule)
       const [tiebaTab,setTiebaTab]=React.useState('settings')
       const [activityError,setActivityError]=React.useState('')
       const tiebaModule=moduleRow(snapshot?.modules,'tieba'),moderationModule=moduleRow(snapshot?.modules,'tieba_moderation')
-      const moderationInstalled=installedModule(tiebaModule)&&nestedTiebaModeration(moderationModule)&&installedModule(moderationModule)
-      const moderationActive=moderationInstalled&&enabledModule(tiebaModule)&&tiebaModule.active!==false&&
-        enabledModule(moderationModule)&&moderationModule.active===true
-      const appearanceEnabled=snapshot?enabledModule(moduleRow(snapshot.modules,'appearance')):bootAppearance
+      const moderationActive=tiebaModerationAvailable(tiebaModule,moderationModule)
+      const appearanceEnabled=snapshot?installedModule(moduleRow(snapshot.modules,'appearance')):bootAppearance
       const appearance=appearanceEnabled?selectedTheme:'classic'
       const traceAvailable=snapshot?.capabilities?.workflow_trace===true
       const navigation=NAV.find(row=>row[0]===section),pages=navigation[2].filter(([id])=>{
         if(id==='trace')return traceAvailable
         if(section==='modules'&&id==='appearance')return appearanceEnabled
-        if(section==='platforms'||section==='persona'&&Object.hasOwn(NAMES,id)&&id!=='main'){
-          const row=moduleRow(snapshot?.modules,id)
-          return row?.kind!=='managed'||installedModule(row)
-        }
+        if(section==='platforms'||section==='persona'&&Object.hasOwn(NAMES,id)&&id!=='main')return platformAvailable(snapshot?.modules,id)
         return true
       })
       const page=pages.some(([id])=>id===requested)?requested:pages[0]?.[0]??null
@@ -1997,17 +2148,42 @@ window.__ModuleLoader__.load({
         saveAppearanceValue(appearanceStorageKey,value)
       }
       const alive=useAlive(),snapshotSeq=React.useRef(0),activitySeq=React.useRef(0),activityFlight=React.useRef(null)
+      const shellLoadedSeq=React.useRef(initialSnapshot?.loadSeq??0),activityUpdated=React.useRef(null),partResults=React.useRef(new Map()),partEpoch=React.useRef(0)
+      const shellRequest=React.useRef(null),paint=React.useRef({kind:'open',start:viewNow()})
+      const [partError,setPartError]=React.useState(null)
+      React.useEffect(()=>{
+        const mark=paint.current
+        if(!mark||!snapshot||loading||typeof window.requestAnimationFrame!=='function'||window.document?.visibilityState==='hidden')return
+        let frame=window.requestAnimationFrame(()=>{frame=window.requestAnimationFrame(()=>{
+          if(paint.current===mark&&window.document?.visibilityState!=='hidden'){
+            recordView(mark.kind,viewNow()-mark.start);paint.current=null
+          }
+        })})
+        return()=>window.cancelAnimationFrame(frame)
+      },[section,page,!!snapshot,loading])
+
       async function reload(){
+        shellRequest.current?.abort();const controller=newController();shellRequest.current=controller
         const seq=++snapshotSeq.current,activityVersion=++activitySeq.current
-        setLoading(true)
+        const revision=previewRevision
+        setError('');setPartError(null);setLoading(true)
         try{
-          const result=await readSettingsSnapshot(fetcher)
+          const result=await readSettingsSnapshot(fetcher,section==='overview',controller?.signal)
           if(!result.documents||!result.profiles)throw Error('设置还没读到，请刷新')
           if(alive.current&&seq===snapshotSeq.current){
+            if(!fetcher&&result.home_summary&&revision===previewRevision)rememberHome(result)
+            shellLoadedSeq.current=seq;setPartError(null)
+            if(result.home_summary&&!result.home_summary.usage_pending)partResults.current.set('overview',{key:seq+':'+partEpoch.current+':overview',at:Date.now(),applied:true})
             setSnapshot(previous=>{
               const workflow_control=validWorkflowControl(result.workflow_control)&&previous?.workflow_control?.revision>result.workflow_control.revision
                 ?previous.workflow_control:result.workflow_control
-              return {...result,workflow_control,modules:mergeModuleRows(previous?.modules,result.modules)}
+              const documents={...result.documents},profiles={...result.profiles}
+              for(const [id,doc] of Object.entries(documents))if(previous?.documents?.[id]?.revision>doc.revision)documents[id]=previous.documents[id]
+              for(const [id,row] of Object.entries(profiles)){
+                const old=previous?.profiles?.[id]
+                if(old?.own?.revision>row.own?.revision||old?.own?.revision===row.own?.revision&&old?.effective?.effective_revision>row.effective?.effective_revision)profiles[id]=old
+              }
+              return {...result,documents,profiles,loadSeq:seq,workflow_control,modules:mergeModuleRows(previous?.modules,result.modules)}
             })
             if(result.activity&&activityVersion===activitySeq.current){
               setActivity(previous=>result.activity_details===false?mergeCompactActivity(previous,result.activity):result.activity)
@@ -2016,19 +2192,29 @@ window.__ModuleLoader__.load({
             setError('')
           }
           return result
-        }catch(error){if(alive.current&&seq===snapshotSeq.current)setError(error.message);throw error}
-        finally{if(alive.current&&seq===snapshotSeq.current)setLoading(false)}
+        }catch(error){
+          if(alive.current&&seq===snapshotSeq.current){
+            if(error.httpStatus===401||error.httpStatus===403)setSnapshot(null)
+            if(!controller?.signal.aborted&&paint.current?.kind==='open'){recordView('open',null);paint.current=null}
+            setError(error.message)
+          }
+          throw error
+        }
+        finally{if(shellRequest.current===controller)shellRequest.current=null;if(alive.current&&seq===snapshotSeq.current)setLoading(false)}
       }
-      function loadActivity(summary=false){
+      function loadActivity(summary=false,freshFor=0){
         if(!alive.current||window.document?.visibilityState==='hidden')return Promise.resolve()
         const compact=summary===true,pending=activityFlight.current
+        if(compact&&freshFor&&activityUpdated.current?.snapshot===snapshotSeq.current&&Date.now()-activityUpdated.current.at<freshFor)return Promise.resolve()
         if(pending){
           if(pending.seq===activitySeq.current&&(compact||!pending.compact))return pending.promise
-          return pending.promise.then(()=>loadActivity(compact))
+          return pending.promise.then(()=>loadActivity(compact,freshFor))
         }
         const seq=++activitySeq.current
-        const promise=readActivity(fetcher,compact).then(result=>{
+        const controller=newController()
+        const promise=readActivity(fetcher,compact,controller?.signal).then(result=>{
           if(alive.current&&seq===activitySeq.current){
+            activityUpdated.current={snapshot:snapshotSeq.current,at:Date.now()}
             const received=result.activity??result
             setActivity(previous=>result.activity_details===false?mergeCompactActivity(previous,received):received)
             setActivityError('')
@@ -2036,11 +2222,80 @@ window.__ModuleLoader__.load({
         }).catch(error=>{
           if(alive.current&&seq===activitySeq.current)setActivityError(error.message)
         }).finally(()=>{if(activityFlight.current?.seq===seq)activityFlight.current=null})
-        activityFlight.current={seq,compact,promise}
+        activityFlight.current={seq,compact,promise,controller}
         return promise
       }
+      const partFlights=React.useRef(new Map())
+      const scope=snapshot?.deferred?(section==='overview'?'overview':section==='platforms'?page:section==='modules'&&page==='catalog'?'workflow':section==='persona'&&page==='state'?'hormone':null):null
+      const homeBusy=snapshot?.home_summary?.usage_pending||Object.values(snapshot?.home_summary?.concurrency?.platforms??{}).some(lane=>lane.models||lane.publications)
+        ||Object.values(snapshot?.home_summary?.platforms??{}).some(state=>state.status==='pending')
+      React.useEffect(()=>{
+        if(!scope||scope==='overview'&&showingPreview)return
+        let current=true,timer
+        const seq=snapshot.loadSeq??0,epoch=partEpoch.current,key=seq+':'+epoch+':'+scope
+        function apply(entry){
+          if(!entry||entry.applied||!current||!alive.current||shellLoadedSeq.current!==seq||partEpoch.current!==epoch)return
+          entry.applied=true
+          const data=entry.data
+          setSnapshot(prev=>{
+            if(scope==='overview')return {...prev,home_summary:data.overview}
+            if(data.platform)return {...prev,overview:{...prev.overview,platforms:{...prev.overview.platforms,[data.platform]:data.state}}}
+            if(scope==='hormone')return {...prev,overview:{...prev.overview,hormone:data.hormone}}
+            const newer=prev.workflow_control?.revision>data.workflow_control?.revision
+            return {...prev,workflow_control:newer?prev.workflow_control:data.workflow_control,workflow_tools:data.workflow_tools}
+          })
+        }
+        function load(force=false){
+          if(!current||window.document?.visibilityState==='hidden')return
+          const cached=partResults.current.get(scope)
+          if(!force&&scope==='overview'&&cached?.key===key&&Date.now()-cached.at<8000){apply(cached);return}
+          if(partFlights.current.has(key))return
+          setPartError(old=>old?.scope===scope?null:old)
+          const controller=newController(),flight={controller}
+          partFlights.current.set(key,flight)
+          readPanelData('/panel-part?name='+scope,fetcher,'读取状态超时，请刷新重试',controller?.signal).then(data=>{
+            if(!current||!alive.current||shellLoadedSeq.current!==seq||partEpoch.current!==epoch)return
+            const entry={key,data,at:Date.now(),applied:false}
+            partResults.current.set(scope,entry);setPartError(old=>old?.scope===scope?null:old);apply(entry)
+          }).catch(err=>{
+            if(current&&alive.current&&shellLoadedSeq.current===seq&&partEpoch.current===epoch)setPartError({scope,message:err.message})
+          }).finally(()=>{
+            if(partFlights.current.get(key)===flight)partFlights.current.delete(key)
+          })
+        }
+        const refresh=()=>load(true)
+        load()
+        if(scope==='overview'&&homeBusy)timer=window.setInterval(refresh,8000)
+        window.document?.addEventListener?.('visibilitychange',refresh)
+        return()=>{
+          current=false;if(timer!==undefined)window.clearInterval(timer)
+          window.document?.removeEventListener?.('visibilitychange',refresh)
+          partFlights.current.get(key)?.controller?.abort();partFlights.current.delete(key)
+        }
+      },[scope,showingPreview,snapshot?.loadSeq,snapshot?.partRevision,scope==='overview'&&homeBusy,fetcher])
+      function mergeSaved(result){
+        if(!alive.current)return
+        const invalidate=!result.profiles&&['settings','platform_settings','activity','hormone'].includes(result.document?.type)
+        if(invalidate){partEpoch.current++;partResults.current.clear();activityUpdated.current=null}
+        setSnapshot(prev=>{
+          const profiles={...prev.profiles},documents={...prev.documents}
+          for(const [p,row] of Object.entries(result.profiles??{})){
+            if((row.own?.revision??0)>=(profiles[p]?.own?.revision??0)&&(row.effective?.effective_profile_id!==profiles[p]?.effective?.effective_profile_id||(row.effective?.effective_revision??0)>=(profiles[p]?.effective?.effective_revision??0)))profiles[p]=row
+          }
+          const doc=result.document
+          if(doc&&doc.revision>=(documents[doc.id]?.revision??0))documents[doc.id]=doc
+          return {...prev,profiles,documents,...(invalidate?{partRevision:partEpoch.current}:{})}
+        })
+        return result
+      }
+      async function refreshProfiles(result){return mergeSaved(result?.profiles?result:await apiRequest('/profiles',undefined,{fetcher}))}
+      const saveDocument=result=>result?.document?mergeSaved(result):reload()
       const loadActivitySummary=()=>loadActivity(true)
-      React.useEffect(()=>{if(!initialSnapshot)reload().catch(()=>{})},[])
+      React.useEffect(()=>{if(!initialSnapshot)reload().catch(()=>{});return()=>{shellRequest.current?.abort();activityFlight.current?.controller?.abort()}},[fetcher])
+      React.useEffect(()=>{
+        if(snapshot&&requested!==page&&(section==='platforms'||section==='persona'))setPage(page)
+      },[snapshot,section,requested,page])
+      React.useEffect(()=>{if(!moderationActive)setTiebaTab('settings')},[moderationActive])
       const appearanceStatus=moduleRow(snapshot?.modules,'appearance')?.status
       React.useEffect(()=>{
         if(appearanceStatus)saveAppearanceValue(appearanceModuleStorageKey,appearanceEnabled?'enabled':'disabled')
@@ -2056,7 +2311,7 @@ window.__ModuleLoader__.load({
       const hasBusy=tasksOf(activity).some(busyTask)
       const showsActivity=!!snapshot&&section==='activity'&&['queue','budget'].includes(page)
       const showsDetailedActivity=showsActivity&&page==='queue'
-      const compactActivity=snapshot?.activity_details===false,shouldPollActivity=showsActivity||hasBusy
+      const compactActivity=snapshot?.activity_details===false,shouldPollActivity=showsActivity||section==='overview'&&!snapshot?.deferred&&hasBusy
       React.useEffect(()=>{
         if(!shouldPollActivity)return
         const doc=window.document
@@ -2076,9 +2331,13 @@ window.__ModuleLoader__.load({
         const raw=FIELDS[specId]
         const spec=isManagedModule(moduleRow(snapshot?.modules,specId))
           ?{...raw,common:raw.common.filter(field=>field.path!=='enabled')}:raw
-        return h(DocumentForm,{key:id+':'+title,document:document(id),spec,title,subtitle,sectionContent,onSaved:reload,fetcher})
+        return h(DocumentForm,{key:id+':'+title,document:document(id),spec,title,subtitle,sectionContent,onSaved:saveDocument,fetcher})
       }
-      const navigate=(nextSection,nextPage,subpage)=>{
+      const navigate=(nextSection,nextPage,subpage,event)=>{
+        if(nextSection!==section||nextPage!==page){
+          const now=viewNow(),eventAt=event?.timeStamp
+          paint.current=Object.hasOwn(viewSamples,nextSection)?{kind:nextSection,start:Number.isFinite(eventAt)&&eventAt>0&&eventAt<=now?eventAt:now}:null
+        }
         setSection(nextSection);setPage(nextPage)
         setTiebaTab(nextSection==='platforms'&&nextPage==='tieba'&&subpage==='moderation'?'moderation':'settings')
       }
@@ -2093,26 +2352,24 @@ window.__ModuleLoader__.load({
             moodForm:form(settings.mood_document_id??'mood','mood','心情设置'),
             hormoneForm:form('hormone','hormone','精力与压力设置')})
           else content=h(React.Fragment,null,
-            separateQQFollow?h(QQMainPersona,{record:snapshot.profiles.qq,document:document('qq'),canManage:true,onSaved:reload,fetcher}):null,
-            h(PersonaForm,{key:page,platform:page,record:snapshot.profiles[page],master:snapshot.profiles.main?.own,showFollow:!separateQQFollow,onSaved:reload,fetcher,dialogueStudy:snapshot.capabilities?.dialogue_style_preview===true}),
+            separateQQFollow?h(QQMainPersona,{record:snapshot.profiles.qq,document:document('qq'),canManage:true,onSaved:refreshProfiles,fetcher}):null,
+            h(PersonaForm,{key:page,platform:page,record:snapshot.profiles[page],master:snapshot.profiles.main?.own,showFollow:!separateQQFollow,onSaved:refreshProfiles,fetcher,dialogueStudy:snapshot.capabilities?.dialogue_style_preview===true}),
             snapshot.profiles[page]?.own&&!snapshot.profiles[page].own.follow_main?h(DocumentForm,{key:page+'-auto-edit',document:document('settings'),
-              spec:personaAutoEditSpec(page),title:'自动改进人设',onSaved:reload,fetcher}):null,
+              spec:personaAutoEditSpec(page),title:'自动改进人设',onSaved:saveDocument,fetcher}):null,
             snapshot.capabilities?.persona_export?h('details',{className:'oj3-details'},h('summary',null,'人设导出与检查'),h(OwnerInsights,{key:'export-'+page,platform:page,fetcher})):null)
         }
         if(section==='memory')content=page==='search'?h(MemorySearch,{fetcher}):page==='diary'?h(Diary,{fetcher}):page==='people'?h(People,{fetcher,sharing:settings.familiarity?.sharing,detailsAvailable:snapshot.capabilities?.people_detail===true,summaryAvailable:snapshot.capabilities?.people_summary===true}):page==='learning'?h(React.Fragment,null,snapshot.capabilities?.reply_learning===true?h(ReplyLearningList,{fetcher,onActivity:loadActivitySummary}):null,h(LearningItems,{snapshot,activity,onSaved:reload,onActivity:loadActivitySummary,fetcher}),foldSettings('学习设置',form(settings.learning_document_id??'learning','learning','学习来源'),form('learning-loop','learning_loop','整理与使用','自动整理遵守活动时段和额度。'))):form('settings','memory','记忆设置')
         if(section==='activity'){
           const replyLearning=snapshot.capabilities?.reply_learning===true?{fetcher,onChanged:loadActivity}:null
-          content=page==='queue'?h(React.Fragment,null,card('最近活动',null,h(TaskList,{activity,onRefresh:loadActivity,replyLearning})),snapshot.capabilities?.daily_report?h('details',{className:'oj3-details'},h('summary',null,'按日查看旧记录'),h(OwnerInsights,{report:true,fetcher})):null):page==='trace'?h(WorkflowTrace,{fetcher}):page==='school'?h(SchoolPanel,{fetcher}):form(settings.activity_document_id??'activity',page,page==='budget'?'额度设置':'日常安排')
+          content=page==='queue'?h(React.Fragment,null,card('最近活动',null,h(TaskList,{activity,onRefresh:loadActivity,replyLearning,readError:activityError})),snapshot.capabilities?.daily_report?h('details',{className:'oj3-details'},h('summary',null,'按日查看旧记录'),h(OwnerInsights,{report:true,fetcher})):null):page==='trace'?h(WorkflowTrace,{fetcher}):page==='school'?h(SchoolPanel,{fetcher}):form(settings.activity_document_id??'activity',page,page==='budget'?'额度设置':'日常安排')
           if(page==='budget'){
             const budget=activity?.budget??snapshot.overview?.budget??{},used=budget.autonomous_wakes,limit=document(settings.activity_document_id??'activity')?.value.budget?.daily_wake_limit??budget.daily_wake_limit
             content=h(React.Fragment,null,card('自动用量',null,tokenStats(budget),h('details',{className:'oj3-details'},h('summary',null,'手动与待确认用量'),hint('手动执行 '+printable(budget.manual_known_tokens)+' Token'),hint('手动待确认 '+printable(budget.manual_uncertain_tokens??0)+' Token'))),card('活动次数',null,h('div',{className:'oj3-statgrid'},stat('主动活动',Number.isSafeInteger(used)&&Number.isSafeInteger(limit)?used+' / '+limit:'—'),stat('手动执行',budget.manual_wakes),stat('回应消息',budget.incoming_wakes)),Number.isSafeInteger(used)&&Number.isSafeInteger(limit)?hint('还可主动 '+Math.max(0,limit-used)+' 次'):null),content)
           }
         }
-        if(section==='platforms')content=page===null?card('平台连接','在模块管理中安装需要使用的渠道。',
+        if(section==='platforms')content=page===null?card('平台连接','在模块管理中安装需要使用的平台。',
           button('打开模块管理',()=>navigate('modules','catalog'),false,true)):h(React.Fragment,null,
-          platformAvailable(snapshot.modules,page)?null:card('渠道模块已暂停','可以修改配置。启用后恢复连接和活动。',
-            button('打开模块管理',()=>navigate('modules','catalog'))),
-          h(AccountBinding,{key:page+'-binding',platform:page,snapshot,onSaved:reload,fetcher}),
+          h(AccountBinding,{key:page+'-binding',platform:page,snapshot,onSaved:reload,fetcher,readFailed:partError?.scope===page}),
           page==='qq'?form(settings.activity_document_id??'activity','qq_owner','主人'):null,
           form(settings.platform_document_ids?.[page]??page,page,NAMES[page]+'设置',undefined,
             page==='tieba'?{'自动看回复':h(TiebaInboxHealth,{snapshot})}:undefined),
@@ -2120,18 +2377,17 @@ window.__ModuleLoader__.load({
             foldSettings('手动操作：浏览、检查新消息',
               h(ManualRound,{key:page+'-round',platform:page,activity,capabilities:snapshot.capabilities,onActivity:loadActivity,fetcher,fixedWindow:settings.platform_chat_windows?.includes(page)===true}),
               h(InboxActions,{platform:page,snapshot,fetcher,onActivity:loadActivitySummary,onSaved:reload})),
+          page==='tieba'?h(TiebaLocalIgnore,{document:document(settings.platform_document_ids?.tieba??'tieba'),fetcher,onSaved:saveDocument,readOnly:tiebaModule?.editable===false}):null,
           page==='tieba'?h(TiebaBlacklist,{fetcher}):null,
           page==='tieba'?foldSettings('查看各吧说话方式',h(TiebaAtmosphere,{snapshot,fetcher})):null,
           page==='bilibili'?foldSettings('B 站自动收件设置',form(docs.bilibili?.value?.bilibili?.inbox_document_id??'bilibili-inbox','inbox','自动看回复')):null)
-        if(section==='platforms'&&page==='tieba'&&moderationInstalled){
+        if(section==='platforms'&&page==='tieba'&&moderationActive){
           const showingModeration=tiebaTab==='moderation'
           content=h(React.Fragment,null,
             h('nav',{className:'oj3-actions',role:'tablist','aria-label':'贴吧设置分区'},
               ...[['settings','贴吧设置'],['moderation','吧务管理']].map(([value,label])=>
                 button(label,()=>setTiebaTab(value),false,tiebaTab===value,{key:value,role:'tab','aria-selected':tiebaTab===value}))),
-            showingModeration?(moderationActive?h(TiebaModerationPanel,{fetcher,readOnly:moderationModule.editable!==true}):
-              card('吧务管理已暂停',enabledModule(tiebaModule)&&tiebaModule.active!==false?'请在模块管理中启用贴吧-吧务管理。':'启用贴吧后可恢复吧务管理。',
-                button('打开模块管理',()=>navigate('modules','catalog')))):content)
+            showingModeration?h(TiebaModerationPanel,{fetcher,readOnly:moderationModule.editable!==true}):content)
         }
         if(section==='modules')content=page==='appearance'?h(AppearancePicker,{value:appearance,onChange:changeAppearance}):h(ModuleCenter,{modules:snapshot.modules,onNavigate:navigate,pluginNavigation:getPluginNavigation?.(),closeSettings,
           onModulesSaved:modules=>{if(alive.current)setSnapshot(previous=>({...previous,modules:mergeModuleRows(previous?.modules,modules)}))},
@@ -2146,11 +2402,11 @@ window.__ModuleLoader__.load({
           appearance==='isometric'?h('div',{className:'oj3-iso-scene','aria-hidden':true},
             ['mint','short','blue'].map(tone=>h('span',{key:tone,className:'oj3-iso-tower oj3-iso-tower--'+tone}))):null,
           h('div',{className:'oj3-head-actions'},
-            button('刷新',()=>refreshPanel().catch(()=>{}),loading))),
-        error?note(error,true):null,loading?h(PanelLoading,{refreshing:!!snapshot,appearance}):null,
+            button(showingPreview&&loading?'正在更新…':'刷新',()=>refreshPanel().catch(()=>{}),loading))),
+        error?note(error,true):partError?.scope===scope?note(partError.message,true):null,loading&&!showingPreview?h(PanelLoading,{refreshing:!!snapshot,appearance}):null,
         !snapshot?(loading||error?null:note('设置暂时无法打开，请刷新。')):h(React.Fragment,null,
-          h('nav',{className:'oj3-nav',role:'tablist','aria-label':'设置主导航'},NAV.map(([id,label,pages])=>h('button',{key:id,type:'button',role:'tab','aria-selected':section===id,className:'oj3-tab',onClick:()=>navigate(id,pages[0][0])},label))),
-          h('div',{className:'oj3-layout','data-has-subnav':pages.length>1},pages.length>1?h('nav',{className:'oj3-subnav',role:'tablist','aria-label':navigation[1]+'分区'},pages.map(([id,label])=>h('button',{key:id,type:'button',role:'tab','aria-selected':page===id,className:'oj3-subtab',onClick:()=>navigate(section,id)},label))):null,h('main',{className:'oj3-content',key:section+':'+page,'aria-busy':loading},showsActivity&&activityError?note(activityError,true):null,content))))
+          h('nav',{className:'oj3-nav',role:'tablist','aria-label':'设置主导航'},NAV.map(([id,label,pages])=>h('button',{key:id,type:'button',role:'tab','aria-selected':section===id,className:'oj3-tab',onClick:event=>navigate(id,pages[0][0],undefined,event)},label))),
+          h('div',{className:'oj3-layout','data-has-subnav':pages.length>1},pages.length>1?h('nav',{className:'oj3-subnav',role:'tablist','aria-label':navigation[1]+'分区'},pages.map(([id,label])=>h('button',{key:id,type:'button',role:'tab','aria-selected':page===id,className:'oj3-subtab',onClick:event=>navigate(section,id,undefined,event)},label))):null,h('main',{className:'oj3-content',key:section+':'+page,'aria-busy':loading},showsActivity&&activityError?note(activityError,true):null,content))))
     }
     return {inject:['slots','uiConversation'],Panel,ModuleCenter,ModuleMcpTools,AppearancePicker,PanelLoading,WorkflowControls,WorkflowTrace,WorkflowTraceRow,NAV,FIELDS,CSS,OwnerInsights,apiRequest,decodeField,buildPatch,createOperationGate,taskState,busyTask,DocumentForm,PersonaForm,QQMainPersona,ManualRound,InboxActions,ProgressBar,TaskProgress,AccountBinding,MemorySearch,Diary,People,PeopleDetail,peopleSummaryStatus,QQAffinity,Portability,TaskList,TaskAction,RecentEvent,HormoneState,LearningItem,LearningItems,ReplyLearningButton,ReplyCorrection,ReplyLearningList,TiebaAtmosphere,TiebaModerationPanel,TiebaModerationRules,UpdateCheck,SchoolPanel,MediaGallery,GalleryTile,GalleryPreview,resultUrl,platformActivityDefinition,PlatformActivityRow,PlatformRoundDock,PlatformRoundForm,
       apply(ctx){
@@ -2168,7 +2424,7 @@ window.__ModuleLoader__.load({
           off.push(ctx.uiConversation.events.register(platformActivityDefinition))
           off.push(slots.inject('conversation.composer.dock',()=>slots.register({name:'conversation.composer.dock',id:'companion-platform-round'},PlatformRoundDock)))
         }
-        let disposed=false;const dispose=()=>{if(disposed)return;disposed=true;for(const fn of off.reverse())try{fn?.()}catch{}}
+        let disposed=false;const dispose=()=>{if(disposed)return;disposed=true;clearHomePreview();for(const fn of off.reverse())try{fn?.()}catch{}}
         ctx.effect?.(()=>dispose,'companion-native-v3:client');return dispose
       },
     }

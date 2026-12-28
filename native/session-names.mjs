@@ -5,6 +5,7 @@ import {NATIVE_HOME_WORKSPACE_ID} from './defaults.mjs'
 
 const hash=value=>createHash('sha256').update(value).digest('hex')
 const clean=value=>[...String(value??'').replace(/\[CQ:[^\]]*\]/g,'').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f]/g,'').replace(/\s+/g,' ').trim()].slice(0,16).join('')
+const peopleMaintenance=input=>input?.purpose==='internal-maintenance'&&input.conversation_id?.startsWith('people:')
 const get=(ctx,key)=>{try{return ctx.get?.(key)??ctx[key]}catch{return undefined}}
 export function sessionNameTime(value=Date.now()){
  const parts=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date(value)),p=Object.fromEntries(parts.map(x=>[x.type,x.value]))
@@ -26,6 +27,12 @@ export class NativeSessionNames{
  _save(key,value,ttl=null){this.store.db.prepare("INSERT INTO cache_entries(key,kind,schema_id,schema_version,value_json,created_at,expires_at) VALUES(?,'session_naming','companion.session_name',1,?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,created_at=excluded.created_at,expires_at=excluded.expires_at").run(key,JSON.stringify(value),this.now(),ttl===null?null:this.now()+ttl)}
  _bindings(){return this.store.db.prepare("SELECT value_json FROM documents WHERE type='conversation_binding' AND json_extract(value_json,'$.platform')='qq'").all().map(x=>JSON.parse(x.value_json))}
  _describe(session,input){
+  // DSH may reuse an empty session for a new conversation. A title written
+  // through rename() is pinned, so only label a committed maintenance turn.
+  if(peopleMaintenance(input)){
+   const first=session.snapshotEvents().find(event=>event.type==='user/message'&&['user','plugin:companion-autonomy'].includes(event.data?.source?.kind))
+   if(first?.data.source.kind!=='plugin:companion-autonomy')return null
+  }
   if(input.session_title)return{title:input.session_title}
   const bindings=this._bindings(),bound=bindings.find(x=>x.session_id===session.id),events=session.snapshotEvents(),source=[...events].reverse().find(x=>x.type==='user/message'&&x.data?.source?.kind==='plugin:companion-qq')?.data.source
   const conversation=input.platform==='qq'?input.conversation_id:bound?.conversation_id??source?.conversation_id
@@ -59,6 +66,13 @@ export class NativeSessionNames{
   const prior=this.chains.get(session.id)??Promise.resolve(),work=prior.catch(()=>{}).then(()=>this._apply(session)).catch(()=>({updated:false,error:'会话命名未完成'}))
   this.chains.set(session.id,work);void work.finally(()=>{if(this.chains.get(session.id)===work)this.chains.delete(session.id)});return work
  }
- attach(){if(typeof this.ctx.on!=='function')return;this.off.push(this.ctx.on('session/created',session=>{void this.update(session)}),this.ctx.on('session/event',(session,event)=>{if(event.type==='user/message'&&event.data?.source?.kind==='plugin:companion-qq')void this.update(session)}))}
+ attach(){
+  if(typeof this.ctx.on!=='function')return
+  this.off.push(this.ctx.on('session/created',session=>{void this.update(session)}),this.ctx.on('session/event',(session,event)=>{
+   if(event.type!=='user/message')return
+   const kind=event.data?.source?.kind
+   if(kind==='plugin:companion-qq'||kind==='plugin:companion-autonomy'&&peopleMaintenance(this.hints.get(session.id)))void this.update(session)
+  }))
+ }
  async close(){this.closed=true;for(const off of this.off)off?.();await Promise.allSettled([...this.chains.values(),...this.groupFlights.values()]);this.hints.clear()}
 }
