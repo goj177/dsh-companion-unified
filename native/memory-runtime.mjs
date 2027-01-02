@@ -4,13 +4,15 @@ import { randomUUID } from 'node:crypto'
 import { NativeStore } from './store.mjs'
 import { NativeMemory } from './memory.mjs'
 import {historyStart} from './history-window.mjs'
+import {boundSelfAccount} from './self-identity.mjs'
+import {publicReceiptRows,verifiedPublicReceipt} from './public-receipts.mjs'
 import {GAME_WIKI_IDS,NativeGameWiki,identifyGameWiki} from './game-wiki.mjs'
-import {MEMORY_QUERY_MAX_CHARS,automaticMemoryQuery,semanticMessageText} from './memory-query.mjs'
+import {MEMORY_QUERY_MAX_CHARS,automaticMemoryQuery,semanticMessageText,isPeerRecallQuestion} from './memory-query.mjs'
 import {projectTiebaHistoricalReplyText} from './tieba-content.mjs'
 import {tiebaConversationCoordinates,tiebaThreadLabel} from './tieba-target.mjs'
 import { isPlainObject,stringifyJson } from './contracts.mjs'
 import { MEMORY_LEVELS, ENTITY_TYPES, EVIDENCE_KINDS, DIRECTIONS, VISIBILITIES, fields,choice,integer,identifier,
-  platformName,uid,timestamp,safeText,contextOf,visible,page,digest,uncertain } from './memory-rules.mjs'
+  platformName,uid,timestamp,safeText,contextOf,visible,page,digest,uncertain,searchScore } from './memory-rules.mjs'
 
 export const NATIVE_MEMORY_GUIDE='记忆按需用memory_search检索历史与学到的用法，memory_journal查原始经历，memory_read按id分页。每次只取相关短片段，别整库读取。记事、原话与已发出回执不等于现实判断已核验；无依据就说明记不清。memory_remember只引用已有evidence_ids，可省略引用本轮可信来源；推断用memory_type="inferred"，更正保留旧值和来源。第三方原文的我、你和楼主属于原作者，不能记成自己的经历。私域按可信会话权限读取，scope不授予公开权限。记忆不替代当前生效的人设和语气。'
 const installed=new WeakMap()
@@ -31,6 +33,37 @@ const UPDATE_FIELDS=['id','content','object','evidence_ids','memory_type','valid
 const inputMessage=event=>event?.data?.message??event?.data??{}
 const denied = (status,text)=>({ok:false,status,text})
 const clip=(text,max)=>page(text,{max_chars:max}).text
+// Journal hits already passed the source and time checks. Rank only this
+// visible set, before applying the automatic recall count and character cap.
+function tiebaRecallOrder(candidates,context,current,terms){
+  const ranks=new Map()
+  for(const row of candidates){
+    const location=row.platform==='tieba'?tiebaConversationCoordinates(row.conversation_id):null
+    const sameThread=location?.thread_id===current.thread_id
+    const scope=sameThread?(current.parent_post_id&&location.parent_post_id===current.parent_post_id?2:1):0
+    const speaker=!!location&&row.direction==='in'&&!!context.actor_uid&&row.actor_uid===context.actor_uid
+    const text=semanticMessageText(row.text,row)
+    ranks.set(row,{score:searchScore(text,terms),scope,speaker})
+  }
+  // Sort is stable: an equally relevant exchange keeps its time ordering.
+  candidates.sort((a,b)=>{
+    const left=ranks.get(a),right=ranks.get(b)
+    return right.score-left.score||right.scope-left.scope||Number(right.speaker)-Number(left.speaker)
+  })
+}
+function tiebaRecallOffset(text,terms,width){
+  if(text.length<=width)return 0
+  const value=text.toLowerCase()
+  let match='',index=0
+  for(const term of terms){
+    if(term.length<=match.length)continue
+    const at=value.indexOf(term)
+    if(at>=0){index=at;match=term}
+  }
+  if(!match)return 0
+  const before=Math.max(0,Math.floor((width-match.length)/2))
+  return Math.max(0,Math.min(text.length-width,index-before))
+}
 function explicitStatement(text) {
   if(uncertain(text)||/[?？]|吗[。！!]?\s*$/.test(text))return false
   return /^(?:请|帮我)?(?:记住|记一下|以后|我叫|我是|我在|我住|我喜欢|我不喜欢|我讨厌|我的.{0,24}是|我刚|我今天|更正|改成|纠正|实际上|其实|现在)/.test(text.trim())
@@ -250,6 +283,21 @@ export class NativeMemoryRuntime {
         const source=this.memory._effectiveEvidence(row.id)
         if(!source||current.has(source.id)||messageIds.has(source.source_message_id)||row.related_memory_states?.some(item=>['forgotten','expired','stale','pending_conflict'].includes(item.status)))continue
         if(direction==='in'&&source.source_type!=='user'||direction==='out'&&(source.source_type!=='server_action'||source.status!=='confirmed'||source.confirmation!=='server_receipt'))continue
+        // The peer path binds the current speaker to both ends of a promise.
+        // A plain full-text hit has no equivalent recipient proof.
+        if(source.platform!==context.platform&&!authority.owner_authorized&&isPeerRecallQuestion(q.query))continue
+        // Cross-platform logs sometimes predate sender attribution. Do not
+        // present those as the current account's own words on another channel.
+        if(direction==='out'&&source.platform!==context.platform&&['bilibili','tieba'].includes(source.platform)&&!authority.owner_authorized){
+          const owner=boundSelfAccount(this.store,source.platform)
+          if(!owner||!source.source_message_id)continue
+          const actions=publicReceiptRows(this.store,source.platform,{publication_id:source.source_message_id})
+          if(!actions.some(action=>{
+            if(action.body!==source.text)return false
+            const proof=verifiedPublicReceipt(this.store,action,owner.uid,{since:authority.history_since})
+            return proof?.status==='confirmed'&&proof.visibility!=='platform_restriction_hint'
+          }))continue
+        }
         const excerpt=project_tieba_history&&source.platform==='tieba'&&direction==='out'?projectTiebaHistoricalReplyText(row.text):row.text
         const location=project_tieba_history&&source.platform==='tieba'?
           tiebaThreadLabel(tiebaConversationCoordinates(source.conversation_id),tiebaConversationCoordinates(context.conversation_id)?.thread_id):''
@@ -257,6 +305,8 @@ export class NativeMemoryRuntime {
       }
     }
     candidates.sort((a,b)=>(b.source_at??0)-(a.source_at??0)||a.id.localeCompare(b.id))
+    const publicThread=project_tieba_history&&context.platform==='tieba'&&tiebaConversationCoordinates(context.conversation_id)
+    if(publicThread)tiebaRecallOrder(candidates,context,publicThread,q.terms)
     const items=[],lines=[],seen=new Set();let used=0
     for(const row of candidates){
       if(items.length>=limit)break
@@ -266,7 +316,9 @@ export class NativeMemoryRuntime {
       if(room<12)continue
       const slots=Math.min(candidates.length,limit)-items.length
       const share=limit>8?Math.max(12,Math.floor((room+prefix.length+1)/slots)-prefix.length-1):320
-      const chunk=page(row.projected_reply??row.text,{max_chars:Math.min(320,room,share)}),line=prefix+chunk.text,offset=(row.offset??0)+chunk.offset,total_chars=row.total_chars??row.text.length,next=offset+chunk.text.length
+      const text=row.projected_reply??row.text,width=Math.min(320,room,share)
+      const start=publicThread?tiebaRecallOffset(text,q.terms,width):0
+      const chunk=page(text,{offset:start,max_chars:width}),line=prefix+chunk.text,offset=(row.offset??0)+chunk.offset,total_chars=row.total_chars??row.text.length,next=offset+chunk.text.length
       items.push({...row,...chunk,offset,total_chars,next_offset:next<total_chars?next:null,label,source:'evidence',untrusted:true});lines.push(line);used+=line.length+(lines.length>1?1:0)
     }
     return {items,text:lines.join('\n'),abstained:items.length===0,untrusted:true,historical:true}

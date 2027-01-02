@@ -3,6 +3,7 @@ import https from 'node:https'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { createHash } from 'node:crypto'
+import {bridgePathKey} from './qq-bridge-cache.mjs'
 export {createQQBridgeCacheReader} from './qq-bridge-cache.mjs'
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex')
@@ -120,7 +121,7 @@ export class NativeQQMedia {
       if(data?.bytes instanceof Uint8Array)bytes=Buffer.from(data.bytes)
       else if(typeof data?.base64==='string')bytes=boundedBase64(data.base64,max_bytes)
       else if(typeof data?.file==='string'&&data.file.startsWith('base64://'))bytes=boundedBase64(data.file.slice(9),max_bytes)
-      else if(ref.kind==='image'&&typeof data?.file==='string'&&data.file.startsWith('/')&&this.bridge_cache_reader){const cached=await this.bridge_cache_reader({bridge_file:data.file,kind:'image',max_bytes});if(!(cached?.bytes instanceof Uint8Array))throw new Error('OneBot缓存未返回可核验的真实图片字节');bytes=Buffer.from(cached.bytes);cache_source=true}
+      else if(ref.kind==='image'&&bridgePathKey(data?.file)&&this.bridge_cache_reader){const cached=await this.bridge_cache_reader({bridge_file:data.file,kind:'image',max_bytes});if(!(cached?.bytes instanceof Uint8Array))throw new Error('OneBot缓存未返回可核验的真实图片字节');bytes=Buffer.from(cached.bytes);cache_source=true}
     }
     if(!bytes&&url){
       assertActive()

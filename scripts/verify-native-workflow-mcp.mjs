@@ -132,6 +132,29 @@ function make(overrides = {}) {
 }
 
 try {
+  if(process.platform==='darwin'&&fs.existsSync('/Applications/OrbStack.app/Contents/MacOS/xbin/docker-tools')){
+    const home=process.env.HOME,commands=[],bin='/Applications/OrbStack.app/Contents/MacOS'
+    try{
+      process.env.HOME=privateRoot
+      const socket=path.join(privateRoot,'.orbstack/run/docker.sock')
+      const simulated=make({docker:path.join(bin,'xbin/docker-tools'),socket,spawnProcess(command,args,options){
+        commands.push([command,args[0],options.shell])
+        const child=new FakeChild()
+        queueMicrotask(()=>{
+          if(args[2]==='image')child.stdout.write(JSON.stringify({id:image,volumes:null}))
+          child.finish(0)
+        })
+        return child
+      }})
+      await simulated.preflight()
+      assert.equal(commands.length,1)
+      assert.equal(commands[0][1],'--host=unix://'+socket)
+      await simulated.preflight({startOrbStack:true})
+      assert.deepEqual(commands[1],[path.join(bin,'bin/orbctl'),'start',false])
+      assert.deepEqual(commands[2],commands[0])
+      await assert.rejects(make({socket}).preflight({startOrbStack:true}),{code:'mcp_sandbox_unavailable'})
+    }finally{process.env.HOME=home}
+  }
   const mcp = make()
   const {digest} = await mcp.stage({taskId: 'task:origin', source})
   assert.match(digest, /^[a-f0-9]{64}$/)

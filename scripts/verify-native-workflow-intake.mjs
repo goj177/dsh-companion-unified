@@ -740,8 +740,8 @@ async function verifyNativeOriginReminder(platform,{privateMode=false}={}){
       return 'export const fixture = true'
     }
     const digest='a'.repeat(64)
-    workflow.mcp={stage:async()=>({digest}),verify:async()=>({digest,tool:spec.name,fixtures:3,spec_digest:workflowToolSpecDigest(spec)}),
-      call:async({input})=>{invocations++;return {value:input.value*2}}}
+    workflow.mcp={stage:async()=>({digest}),verify:async({spec:contract})=>({digest,tool:contract.name,fixtures:3,spec_digest:workflowToolSpecDigest(contract)}),
+      call:async({input})=>{invocations++;return {value:input.value*Number(input.factor??2)}}}
     const {task:toBuild}=activity.runOneRound(platform,{trigger:'autonomous',idempotency_key:'fixture-origin-mcp'})
     const building=bindTurn(toBuild,'origin-build-attempt')
     assert.equal(building.events.build_tool_available,true)
@@ -788,6 +788,46 @@ async function verifyNativeOriginReminder(platform,{privateMode=false}={}){
     oldAttemptFinished(toBuild.id)
     await workflow.pulse()
     assert.equal(workflow.state.getContinuation(job.event_id).dispatch_revision,1)
+
+    // A self-initiated platform round can build, resume and use its own
+    // public tool without an approval turn. Revoking the switch blocks reads.
+    {
+      const setWeb=enabled=>core._configureWorkflowControl({key:'public_tools',enabled,expected_revision:core.workflowControls.refresh().revision})
+      assert.equal(setWeb(true).public_tools.active,true)
+      const {task:webTask}=activity.runOneRound(platform,{trigger:'autonomous',idempotency_key:'fixture-web-mcp'})
+      const autonomous=bindTurn(webTask,'autonomous-web')
+      assert.equal(autonomous.events.public_tools_authorized,true)
+      let pageReads=0
+      const previousRead=workflow.readPublicResource
+      workflow.readPublicResource=async({kind,id,assertCurrent})=>{
+        assert.equal(kind,'public_https');assert.equal(id,'https://example.com/number')
+        assertCurrent();pageReads++;return '3'
+      }
+      const webSpec={...spec,inputSchema:{...spec.inputSchema,properties:{...spec.inputSchema.properties,factor:{type:'string'}},
+        required:['value','factor']},fixtures:spec.fixtures.map(row=>({...row,input:{...row.input,factor:'2'}})),
+        access:{reads:[{kind:'public_https',id:'https://example.com/number',input_field:'factor'}]}}
+      const built=await core.channelDecision({operation:'build_tool',tool_spec:webSpec,reason:'从公开资料获取计算系数'},{agent:autonomous.agent})
+      oldAttemptFinished(webTask.id)
+      await workflow.pulse()
+      const result=workflow.state.getTool(built.job_id).result
+      assert.equal(result.status,'ready');assert.equal(pageReads,0)
+      await workflow.pulse()
+      assert.equal(activity.get(webTask.id).status,'queued')
+      store.db.prepare("UPDATE actions SET metadata_json=json_set(metadata_json,'$.origin_reminder_started',json('true')) WHERE id=?").run(webTask.id)
+      const resumedWeb=bindTurn(activity.get(webTask.id),'autonomous-web-resumed')
+      const invokeWeb=input=>core.channelDecision({operation:'invoke_tool',artifact_id:result.artifact_id,input},{agent:resumedWeb.agent})
+      await assert.rejects(invokeWeb({value:6,factor:'5'}),/输入契约/)
+      assert.equal(setWeb(false).public_tools.active,false)
+      await assert.rejects(invokeWeb({value:6}),/自动授权已关闭/)
+      assert.equal(pageReads,0)
+      setWeb(true)
+      assert.equal((await invokeWeb({value:6})).output.value,18)
+      assert.equal(pageReads,1)
+      core.channelDecision({operation:'decide',decision:'silence'},{agent:resumedWeb.agent})
+      oldAttemptFinished(webTask.id)
+      setWeb(false)
+      workflow.readPublicResource=previousRead
+    }
 
     const originalText='这里是测试中的完整原始来信，只应保留在原渠道。'
     for(const permit of [true,false]){
@@ -1037,6 +1077,13 @@ async function verifyWorkflowControls(){
     assert.equal(core.services.workflow.autoEnableOffline(),true)
     assert.deepEqual(change(7,'offline_tools',false).offline_tools,{enabled:false,active:false})
 
+    assert.deepEqual(settings().public_tools,{enabled:false,active:false})
+    assert.deepEqual(change(8,'public_tools',true).public_tools,{enabled:true,active:true})
+    await core.close();core=null
+    fixture.dispose();fixture=null
+    await start()
+    assert.equal(core.services.workflow.autoEnablePublic(),true)
+    assert.equal(core.services.workflow.autoEnableOffline(),false)
     const tiebaSettings=store.getDocument('tieba')
     store.putDocument({id:'tieba',type:tiebaSettings.type,expected_revision:tiebaSettings.revision,value:{...tiebaSettings.value,enabled:true}})
     const {activity,social}=core.services,{outbox}=social

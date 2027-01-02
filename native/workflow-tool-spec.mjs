@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto'
+import {publicWebURL} from './workflow-public-web.mjs'
 import {redactText} from './memory-rules.mjs'
 
 export const workflowCatalogModules=Object.freeze(['qq','tieba','bilibili','general'])
@@ -77,7 +78,7 @@ function bounds(value,min,max,check){
 
 const count=(value,max)=>Number.isSafeInteger(value)&&value>=0&&value<=max
 
-function normalizeSchema(schema,depth,total){
+function normalizeSchema(schema,depth,total,path){
   require(depth<=MAX_DEPTH&&++total.nodes<=MAX_SCHEMAS,badSpec)
   const fields=Object.fromEntries(entries(schema,5,badSpec))
   const {type}=fields
@@ -85,9 +86,10 @@ function normalizeSchema(schema,depth,total){
     key==='type'||key==='description'||FIELDS[type].includes(key)),badSpec)
   if(Object.hasOwn(fields,'description'))require(text(fields.description,480),badSpec)
   if(type==='object'){
-    require(fields.additionalProperties===false,badSpec)
+    if(fields.additionalProperties!==false)
+      throw error('mcp_spec_invalid','MCP 工具契约中的 '+path+' 需要 additionalProperties:false，数组中的对象也要设置。')
     fields.properties=Object.fromEntries(entries(fields.properties,MAX_PROPERTIES,badSpec).map(([key,child])=>
-      [key,normalizeSchema(child,depth+1,total)]))
+      [key,normalizeSchema(child,depth+1,total,path+'.properties.'+(/^[a-zA-Z0-9_]+$/.test(key)?key:'*'))]))
     if(Object.hasOwn(fields,'required')){
       const required=array(fields.required,MAX_PROPERTIES,badSpec)
       require(required.every(key=>property(key)&&Object.hasOwn(fields.properties,key))&&
@@ -96,7 +98,7 @@ function normalizeSchema(schema,depth,total){
     }
   }
   if(type==='array'){
-    fields.items=normalizeSchema(fields.items,depth+1,total)
+    fields.items=normalizeSchema(fields.items,depth+1,total,path+'.items')
     bounds(fields,'minItems','maxItems',value=>count(value,MAX_ITEMS))
   }
   if(type==='string')bounds(fields,'minLength','maxLength',value=>count(value,MAX_STRING))
@@ -104,8 +106,8 @@ function normalizeSchema(schema,depth,total){
   return fields
 }
 
-function rootSchema(value){
-  const normalized=normalizeSchema(value,0,{nodes:0})
+function rootSchema(value,path='schema'){
+  const normalized=normalizeSchema(value,0,{nodes:0},path)
   require(normalized.type==='object',badSpec)
   return normalized
 }
@@ -163,8 +165,10 @@ function normalizeAccess(access,inputSchema){
   if(result.reads!==undefined){
     result.reads=array(result.reads,3,badSpec).map(read=>{
       const {kind,id,input_field}=exactObject(read,['kind','id','input_field'],badSpec)
-      const validId=typeof id==='string'&&((kind==='bilibili_video'&&/^BV[0-9A-Za-z]{10}$/.test(id))||
+      if(kind==='public_https')try{publicWebURL(id)}catch{throw badSpec()}
+      const validId=typeof id==='string'&&(kind==='public_https'||(kind==='bilibili_video'&&/^BV[0-9A-Za-z]{10}$/.test(id))||
         (kind==='text_asset'&&/^asset:[a-f0-9]{64}$/.test(id))||
+        (kind==='tieba_user_threads'&&/^[1-9][0-9]{0,18}$/.test(id))||
         (kind==='bilibili_search'&&text(id,120)&&id.length>0&&id===id.trim()&&!/[\0\r\n]/u.test(id)&&
           !/https?:\/\//iu.test(id)&&redactText(id)===id))
       require(validId&&
@@ -180,7 +184,7 @@ function normalizeAccess(access,inputSchema){
 
 export function workflowToolAccessLabels(access){
   if(!access)return []
-  const labels={bilibili_video:'访客读取 B 站公开视频',bilibili_search:'访客搜索 B 站公开视频，关键词',text_asset:'读取已登记文本素材'}
+  const labels={public_https:'匿名读取公开网址',bilibili_video:'访客读取 B 站公开视频',bilibili_search:'访客搜索 B 站公开视频，关键词',tieba_user_threads:'访客读取贴吧用户公开主题帖，用户 UID',text_asset:'读取已登记文本素材'}
   return [...(access.reads??[]).map(read=>`${labels[read.kind]} ${read.id}`),
     ...(access.save_result===true?['将这次结果保存为仅主人可见的 JSON 素材']:[])]
 }
@@ -192,14 +196,18 @@ export function validateWorkflowToolSpec(spec){
   require(text(result.name,48)&&TOOL_NAME.test(result.name)&&property(result.name)&&result.name!=='compare_thread_text',badSpec)
   require(text(result.description,480)&&result.description.trim().length>0,
     ()=>error('mcp_spec_invalid','MCP 工具说明必填，UTF-8 长度最多 480 字节。'))
-  result.inputSchema=rootSchema(result.inputSchema)
-  result.outputSchema=rootSchema(result.outputSchema)
+  result.inputSchema=rootSchema(result.inputSchema,'inputSchema')
+  result.outputSchema=rootSchema(result.outputSchema,'outputSchema')
   if(Object.hasOwn(result,'access'))result.access=normalizeAccess(result.access,result.inputSchema)
   const badFixture=()=>error('mcp_spec_invalid','MCP 验证样例须包含不同的合成输入及其不同的预期结果，并符合输入输出契约。')
   result.fixtures=array(result.fixtures,6,badFixture).map(item=>{
     const {input,expected}=exactObject(item,['input','expected'],badFixture)
     return {expected:checkedData(expected,result.outputSchema,badFixture),input:checkedData(input,result.inputSchema,badFixture)}
   })
+  for(const read of result.access?.reads??[]){
+    if(read.kind==='tieba_user_threads'&&result.fixtures.some(item=>/^[0-9]+$/.test(item.input[read.input_field])))
+      throw error('mcp_spec_invalid','贴吧 UID 填在 access.reads 的 id。input_field 接收主题列表 JSON 字符串，样例请使用合成的列表。仅查主页请直接用 companion_read 的 tieba.user_threads，args 填 uid。')
+  }
   const inputs=new Set(result.fixtures.map(item=>JSON.stringify(item.input)))
   const outputs=new Set(result.fixtures.map(item=>JSON.stringify(item.expected)))
   require(inputs.size===result.fixtures.length&&inputs.size>=2&&outputs.size>=2,badFixture)
@@ -216,7 +224,7 @@ export function validateWorkflowToolCallerInput(spec,input){
   if(!reads?.length)return validateWorkflowToolInput(spec,input)
   const reserved=new Set(reads.map(read=>read.input_field))
   const {properties,required,...schema}=spec.inputSchema
-  return checkedData(input,{...schema,properties:Object.fromEntries(Object.entries(properties).filter(([key])=>!reserved.has(key))),
+  return checkedData(input===undefined?{}:input,{...schema,properties:Object.fromEntries(Object.entries(properties).filter(([key])=>!reserved.has(key))),
     required:required.filter(key=>!reserved.has(key))},badInput)
 }
 

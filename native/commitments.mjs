@@ -20,7 +20,7 @@ const acts = /提醒|告诉|通知|贴|发|回|分享|看|查|核对|验证|确�
 const thirdPerson = /(?:他|她|作者|楼主|对方|别人|这个人|用户)(?:[^。！？\n]{0,10})?(?:说|问|写|承诺|答应|表示)/u
 const timed = /今天|今[晚早]|明[天早晚]|后天|本周|下周|周[一二三四五六日天]|星期[一二三四五六日天]|\d{1,4}[-年]\d{1,2}[-月]\d{1,2}|[\d一二三四五六七八九十]{1,3}月[\d一二三四五六七八九十]{1,3}[日号]|[\d一二三四五六七八九十两]{1,4}(?:个?小时|分钟|天|点|时)[后钟半整前:]?/u
 
-function ownPromise(quote) {
+export function ownPromise(quote) {
   const plain = maskSpeechText(quote).text
   const opening = firstPerson.exec(quote)?.[0]
   return !!opening && plain[opening.indexOf('我')] === '我' && acts.test(plain) && !uncertain.test(plain) && !thirdPerson.test(plain) && !/[？?]/u.test(plain)

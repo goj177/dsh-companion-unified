@@ -113,6 +113,22 @@ export function encodePageRequest({thread_id,post_id,page=1,limit=30,sort=1,bdus
 export function encodeSubRequest({thread_id,post_id,page=1,bduss=''}){return pbBytes(1,Buffer.concat([pbInt(1,tiebaId(thread_id)),pbInt(2,tiebaId(post_id)),pbInt(4,page),pbBytes(9,common(bduss))]))}
 function pbUser(bytes){const row={uid:'',name:'',name_show:'',portrait:''};for(const f of pbFields(bytes)){if(f.field===2&&f.value!==undefined)row.uid=f.value.toString();else if(f.bytes&&f.field===3)row.name=utf8(f.bytes);else if(f.bytes&&f.field===4)row.name_show=utf8(f.bytes);else if(f.bytes&&f.field===5)row.portrait=utf8(f.bytes)}if(!row.name_show)row.name_show=row.name;return row}
 export function encodeProfileRequest({portrait,bduss=''}){return pbBytes(1,Buffer.concat([pbInt(2,1),pbInt(15,1),pbString(16,portrait),pbBytes(9,common(bduss))]))}
+export function encodeUserThreadsRequest({uid,page=1}){return pbBytes(1,Buffer.concat([pbInt(1,tiebaId(uid)),pbInt(4,1),pbInt(5,1),pbInt(26,page),pbInt(33,1),pbBytes(27,common('','12.64.1.1'))]))}
+export function parseUserThreads(bytes,uid){
+  const all=pbFields(bytes),error=all.find(x=>x.field===1)?.bytes
+  if(error){const code=pbFields(error).find(x=>x.field===1)?.value??0n;if(code!==0n){const e=new TiebaError('贴吧用户发帖列表读取被拒绝','read_failed');e.server_code=Number(code);throw e}}
+  const data=all.find(x=>x.field===2)?.bytes
+  if(!data)throw new TiebaError('贴吧用户发帖列表缺少数据','invalid_response')
+  const rows=[]
+  for(const entry of pbFields(data)){
+    if(entry.field!==1||!entry.bytes)continue
+    const fields=pbFields(entry.bytes),value=n=>fields.find(x=>x.field===n)?.value?.toString()??'',string=n=>{const b=fields.find(x=>x.field===n)?.bytes;return b?utf8(b):''}
+    const author_uid=value(18),thread_id=value(2),post_id=value(3),bar=string(6),title=string(7),seconds=Number(value(5))
+    if(author_uid!==uid||!thread_id||thread_id==='0'||!post_id||post_id==='0'||!bar||!title||!Number.isSafeInteger(seconds)||seconds<=0||seconds>4294967295)throw new TiebaError('用户主题作者或坐标无法核验','invalid_response')
+    rows.push({author_uid,thread_id,post_id,bar,title,created_at:seconds*1000})
+  }
+  return rows
+}
 export function parseUserProfile(bytes){const fields=pbFields(bytes),error=fields.find(x=>x.field===1)?.bytes;if(error){const code=pbFields(error).find(x=>x.field===1)?.value??0n;if(code!==0n){const failure=new TiebaError('官方用户资料读取被拒绝','read_failed');failure.server_code=Number(code);throw failure}}const data=fields.find(x=>x.field===2)?.bytes,user=data&&pbFields(data).find(x=>x.field===1)?.bytes;if(!user)throw new TiebaError('官方用户资料缺少身份字段','invalid_response');return pbUser(user)}
 export function parsePagePosts(bytes){const rows=[];for(const top of pbFields(bytes))if(top.field===2&&top.bytes)for(const p of pbFields(top.bytes))if(p.field===6&&p.bytes){const row={post_id:'',floor:0,author_uid:'',likes:0,reply_count:0,source_at:0,text:''},parts=[];for(const f of pbFields(p.bytes)){if(f.value!==undefined){if(f.field===1)row.post_id=f.value.toString();else if(f.field===3)row.floor=small(f.value);else if(f.field===4)row.source_at=small(f.value)*1000;else if(f.field===19)row.author_uid=f.value.toString();else if(f.field===13)row.reply_count=small(f.value)}else if(f.field===5&&f.bytes)parts.push(f.bytes);else if(f.field===37&&f.bytes)for(const a of pbFields(f.bytes))if(a.field===1&&a.value!==undefined)row.likes=small(a.value)}if(row.floor&&row.post_id)rows.push({...row,...parseTiebaContent(parts)})}return rows}
 /** SimpleForum and ThreadInfo fields returned by the official PbPage API. */

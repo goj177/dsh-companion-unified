@@ -236,8 +236,11 @@ async function captureNativeActivityBatches(){
   try{
     initNativeDefaults(store,{now:now()})
     const policy=store.getDocument('activity')
+    store.putDocument({id:'qq',type:'platform_settings',expected_revision:store.getDocument('qq')?.revision??0,
+      value:{platform:'qq',enabled:true,qq:{access:{group_policy:'allowlist',allowed_group_uids:['9041124']}}}})
     store.putDocument({id:policy.id,type:policy.type,expected_revision:policy.revision,value:{...policy.value,enabled:true,
-      batching:{...policy.value.batching,batch_ms:0},idle:{...policy.value.idle,enabled:false}}})
+      qq:{...policy.value.qq,group_conversations:['group:9041124']},
+      batching:{...policy.value.batching,batch_ms:0},idle:{...policy.value.idle,enabled:false,qq_targets:['group']}}})
     const activity=new NativeActivity({store,now,runner:async(batch,controls)=>{
       controls.assert_active()
       controls.mark_started()

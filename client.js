@@ -1878,7 +1878,7 @@ window.__ModuleLoader__.load({
     }
     const pluginReleaseUrl=/^https:\/\/github\.com\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+\/releases\/latest$/
     const pluginPackageName=/^[a-z0-9][a-z0-9._-]*$/
-    const workflowSwitches=[['enabled','工作流总开关'],['qq','QQ 来信'],['bilibili','B站来信'],['tieba','贴吧来信'],['activity','自主活动'],['offline_tools','自动启用纯离线自建工具']]
+    const workflowSwitches=[['enabled','工作流总开关'],['qq','QQ 来信'],['bilibili','B站来信'],['tieba','贴吧来信'],['activity','自主活动'],['offline_tools','自动启用纯离线自建工具'],['public_tools','自动启用公开联网自建工具']]
     const validWorkflowControl=value=>Number.isSafeInteger(value?.revision)&&value.revision>=0&&
       typeof value.enabled==='boolean'&&typeof value.active==='boolean'
     function WorkflowControls({control,modules,fetcher,onControlSaved,onRefresh}){
@@ -1909,13 +1909,14 @@ window.__ModuleLoader__.load({
         })
       }
       const controls=workflowSwitches.flatMap(([key,label])=>{
-        const state=key==='enabled'?control:key==='offline_tools'?control.offline_tools:control.channels?.[key]
+        const state=key==='enabled'?control:['offline_tools','public_tools'].includes(key)?control[key]:control.channels?.[key]
         if(typeof state?.enabled!=='boolean'||typeof state.active!=='boolean')return []
         const blocked=!platformAvailable(modules,key)
         const range=key==='tieba'?({all:'全帖',fixed:'指定帖'})[state.scope]:null
         const since=key!=='enabled'&&(typeof state.since==='string'||Number.isSafeInteger(state.since)&&state.since>0)?dateText(state.since):''
         const detail=['配置'+(state.enabled?'已开启':'已关闭'),blocked?'请先安装对应渠道模块':state.active?'当前已生效':'当前未生效',
           range?'范围：'+range:null,since?'接管起点：'+since:null,
+          key==='public_tools'?'通过验证后，可匿名读取固定 HTTPS 网页、公开接口、贴吧用户主题和 B 站公开资料。关闭后停止自动联网。私有素材及保存结果仍需单独授权':null,
           key==='offline_tools'?'仅适用于此后验证通过且未申请读取资料、联网或保存结果的工具':null].filter(Boolean).join(' · ')
         return [h(Field,{key,field:bool('workflow_control.'+key,label),value:state.enabled,detail,
           disabled:blocked||busy||control.editable!==true||!onControlSaved,onChange:blocked?undefined:value=>save(key,value)})]

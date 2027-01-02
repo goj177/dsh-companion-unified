@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import {assertWindowsPrivate,windows,windowsLocalPath} from './private-files.mjs'
 import path from 'node:path'
+import {homedir} from 'node:os'
 import {spawn} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
 import {canonicalWorkflowToolSchema,validateWorkflowToolSpec,validateWorkflowToolInput,
@@ -38,7 +40,8 @@ const cancelled = () => failure('mcp_cancelled', 'MCP 操作已取消。')
 const digestOf = data => createHash('sha256').update(data).digest('hex')
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const exactKeys = (value, keys) => record(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
-const absolutePath = value => typeof value === 'string' && path.isAbsolute(value) && !/[\0\r\n,"]/.test(value)
+const dockerPipe = 'npipe:////./pipe/docker_engine'
+const absolutePath = value => typeof value === 'string' && path.isAbsolute(value) && (!windows || windowsLocalPath(value)) && !/[\0\r\n,"]/.test(value)
 
 function privateDirectory(directory) {
   if (!absolutePath(directory) || path.resolve(directory) !== directory) throw invalidArtifact()
@@ -49,15 +52,18 @@ function privateDirectory(directory) {
     if (!fs.lstatSync(current).isDirectory()) throw invalidArtifact()
   }
   const stat = fs.lstatSync(directory)
-  if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw invalidArtifact()
+  if (!stat.isDirectory() || (!windows && (stat.mode & 0o077) !== 0) || (process.getuid && stat.uid !== process.getuid())) throw invalidArtifact()
+  assertWindowsPrivate(directory)
   return directory
 }
 
 function readImmutable(file, maximum) {
+  const original = fs.lstatSync(file)
+  if (!original.isFile() || original.isSymbolicLink()) throw invalidArtifact()
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const stat = fs.fstatSync(fd)
-    if (!stat.isFile() || stat.size > maximum || (stat.mode & 0o222) !== 0) throw invalidArtifact()
+    if (!stat.isFile() || stat.dev !== original.dev || stat.ino !== original.ino || stat.size > maximum || (stat.mode & 0o222) !== 0) throw invalidArtifact()
     const buffer = Buffer.alloc(stat.size)
     let position = 0
     while (position < buffer.length) {
@@ -75,9 +81,15 @@ function readImmutable(file, maximum) {
 function writeImmutable(directory, file, data) {
   const temporary = path.join(directory, `.new-${randomUUID()}`)
   try {
-    fs.writeFileSync(temporary, data, {flag: 'wx', mode: 0o444})
+    // The Windows read-only attribute applies to all hard links. Remove the
+    // temporary name before setting it so unlink cannot clear the attribute.
+    fs.writeFileSync(temporary, data, {flag: 'wx', mode: windows ? 0o600 : 0o444})
     try {
       fs.linkSync(temporary, file)
+      if (windows) {
+        fs.unlinkSync(temporary)
+        fs.chmodSync(file, 0o444)
+      }
     } catch (error) {
       if (error.code !== 'EEXIST' || !readImmutable(file, data.length).equals(data)) throw invalidArtifact()
     }
@@ -347,9 +359,20 @@ class PrivateMcpSession {
   }
 }
 
+export function windowsDockerOptions(docker, socket, config, systemRoot=process.env.SystemRoot) {
+  if (!windowsLocalPath(docker) || !/\\docker[.]exe$/i.test(docker) ||
+      ![dockerPipe,'npipe:////./pipe/dockerDesktopLinuxEngine'].includes(socket) ||
+      !windowsLocalPath(systemRoot) || !windowsLocalPath(config)) throw unavailable()
+  return {
+    common: [`--host=${socket}`, `--config=${config}`],
+    options: {cwd:config, env:{HOME:config, USERPROFILE:config, LANG:'C', SystemRoot:systemRoot,
+      PATH:path.win32.join(systemRoot,'System32')}, shell:false, windowsHide:true},
+  }
+}
+
 /** Private, single-tool stdio MCP. Only the container gets generated source. */
 export class NativeWorkflowMcp {
-  constructor({artifactDirectory, docker, image, socket = '/var/run/docker.sock', spawnProcess = spawn, timeoutMs = 10_000, cleanupTimeoutMs = 4_000} = {}) {
+  constructor({artifactDirectory, docker, image, socket = windows ? dockerPipe : '/var/run/docker.sock', spawnProcess = spawn, timeoutMs = 10_000, cleanupTimeoutMs = 4_000} = {}) {
     this.artifactDirectory = artifactDirectory
     this.docker = docker
     this.image = image
@@ -382,13 +405,15 @@ export class NativeWorkflowMcp {
   }
 
   runtime(directory) {
-    if (!absolutePath(this.docker) || typeof this.image !== 'string' || !IMAGE_ID.test(this.image) || !absolutePath(this.socket) ||
+    if (!absolutePath(this.docker) || typeof this.image !== 'string' || !IMAGE_ID.test(this.image) || (!windows && !absolutePath(this.socket)) ||
         !Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 30_000 ||
         !Number.isSafeInteger(this.cleanupTimeoutMs) || this.cleanupTimeoutMs < 1 || this.cleanupTimeoutMs > 10_000) throw unavailable()
     let config
     try { config = privateDirectory(path.join(directory, '.docker')) } catch { throw unavailable() }
-    const common = [`--host=unix://${this.socket}`, `--config=${config}`]
-    const options = {cwd: config, env: {HOME: config, LANG: 'C', PATH: '/usr/bin:/bin'}, shell: false}
+    const {common,options} = windows ? windowsDockerOptions(this.docker,this.socket,config) : {
+      common: [`--host=unix://${this.socket}`, `--config=${config}`],
+      options: {cwd: config, env: {HOME: config, LANG: 'C', PATH: '/usr/bin:/bin'}, shell: false},
+    }
     const run = (args, signal) => dockerCommand(this.spawnProcess, this.docker, [...common, ...args], options, this.cleanupTimeoutMs, signal)
     const start = name => this.spawnProcess(this.docker, [...common, 'start', '--attach', '--interactive', name], {...options, stdio: ['pipe', 'pipe', 'pipe']})
     return {run, start}
@@ -401,10 +426,22 @@ export class NativeWorkflowMcp {
     if (info.code !== 0 || image?.id !== this.image || !(image.volumes === null || exactKeys(image.volumes, []))) throw unavailable()
   }
 
-  async preflight({signal} = {}) {
+  async preflight({signal, startOrbStack=false} = {}) {
     let directory
     try { directory = privateDirectory(this.artifactDirectory) } catch { throw unavailable() }
     const {run} = this.runtime(directory)
+    // A local queue request can wake its configured runtime. Neither generated
+    // code nor tool inputs provide the executable, arguments or socket path.
+    if(startOrbStack&&process.platform==='darwin'&&this.socket===path.join(homedir(),'.orbstack/run/docker.sock')&&
+      !fs.existsSync(this.socket)){
+      const bin='/Applications/OrbStack.app/Contents/MacOS'
+      let executable
+      try { executable=fs.realpathSync.native(this.docker) } catch { throw unavailable() }
+      if(executable!==path.join(bin,'xbin/docker-tools'))throw unavailable()
+      const started=await dockerCommand(this.spawnProcess,path.join(bin,'bin/orbctl'),['start'],
+        {cwd:directory,env:{HOME:homedir(),LANG:'C',PATH:'/usr/bin:/bin'},shell:false},30000,signal)
+      if(started.code!==0)throw unavailable()
+    }
     await this.inspectImage(run,signal)
     return {available:true}
   }

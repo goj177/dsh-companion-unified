@@ -1,3 +1,4 @@
+import {assertWindowsPrivate,windows} from './private-files.mjs'
 import {readFile, lstat, open, link, unlink} from 'node:fs/promises'
 import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
@@ -39,7 +40,8 @@ export async function savedSchoolCard(runtimeRoot){
   const file=join(runtimeRoot,CARD_FILE)
   let info
   try{info=await lstat(file)}catch(error){if(error.code==='ENOENT')return null;throw error}
-  if(!info.isFile()||(info.mode&0o077)!==0||info.size>4096)throw Error('托儿所园牌文件权限或格式无效')
+  if(!info.isFile()||!windows&&(info.mode&0o077)!==0||info.size>4096)throw Error('托儿所园牌文件权限或格式无效')
+  assertWindowsPrivate(file)
   let card
   try{card=JSON.parse(await readFile(file,'utf8'))}catch{throw Error('托儿所园牌文件无法读取')}
   return validateCard(card)
@@ -54,6 +56,7 @@ export async function schoolCard(runtimeRoot){
 export async function enrollSchoolCard(runtimeRoot,{fetcher,name}){
   const existing=await savedSchoolCard(runtimeRoot)
   if(existing)return existing
+  assertWindowsPrivate(runtimeRoot)
   const file=join(runtimeRoot,CARD_FILE),pending=file+'.pending'
   let handle
   try{handle=await open(pending,'wx',0o600)}catch(error){

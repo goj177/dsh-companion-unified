@@ -207,7 +207,31 @@ export class NativeBilibili {
       assertRunActive(scope);this._cachePut('network','last-read',{at:this._now()},3600000);this._pause({http_status:response.status,server_code:null,write:false});return response
     }finally{if(entered)release();else previous.then(release,release)}
   }
-  async _nav(cred,{fresh=false,owner_login=false}={}){return (await this._get('/x/web-interface/nav',{}, {cred,auth:false,ttl:600000,force:fresh,owner_login})).data}
+  // Reuse public fields the platform already returned. Never copy a login
+  // response, a peer's card or a free-form message into the shared identity.
+  _observeSelfProfile(members){
+    if(!members.length||this.store.readOnly)return
+    try{
+      const {account_entity_id:entity_id}=this._settings().value
+      if(!entity_id||!nativeModuleEnabled(this.store,'bilibili')||this.store.getDocument('settings')?.value.memory?.enabled===false)return
+      const uid=accountSourceUid(this.store,'bilibili',entity_id)
+      if(!uid)return
+      const member=members.find(row=>row&&String(row.mid)===uid&&typeof row.uname==='string'&&row.uname.trim())
+      if(!member)return
+      const previous=this._cacheGet('self-profile',uid)
+      const profile={entity_id,uid,name:cleanSourceText(member.uname,80)}
+      if(typeof member.sign==='string'){
+        const sign=cleanSourceText(member.sign,160)
+        if(sign&&redactText(sign)===sign&&!/(?:https?:\/\/|@|(?:\d[\s-]*){6}|密码|密钥|电话|微信|加群)/iu.test(sign))profile.sign=sign
+      }else if(previous?.entity_id===entity_id&&previous.sign)profile.sign=previous.sign
+      if(!isDeepStrictEqual(previous,profile))this._cachePut('self-profile',uid,profile,7*86400000)
+    }catch{assertRunActive()} // Optional hints never block a normal login or read.
+  }
+  async _nav(cred,{fresh=false,owner_login=false}={}){
+    const {data,cached}=await this._get('/x/web-interface/nav',{}, {cred,auth:false,ttl:600000,force:fresh,owner_login})
+    if(!cached&&data?.isLogin===true)this._observeSelfProfile([data])
+    return data
+  }
   async _source({kind='read',body,ref='',actor_uid='',source_id='',session_id='',conversation_id='',visibility='public'}){
     assertRunActive()
     const value=text(body,2*1024*1024),ids=[];let asset_id=null
@@ -302,6 +326,11 @@ export class NativeBilibili {
     if(public_only&&(data.bvid!==bvid||data.state!==0||data.rights?.is_upower_exclusive||data.rights?.arc_pay||data.rights?.ugc_pay))throw new BilibiliError('该视频未确认是访客可读的公开稿件',{code:'read_failed'})
     const item={bvid,aid:biliId(data.aid),cid:biliId(data.cid),title:text(String(data.title??''),4000),description:text(String(data.desc??''),64000),duration:Number(data.duration??0),owner:{uid:biliId(data.owner?.mid),name:cleanSourceText(data.owner?.name,200)},cached}
     const sources=record?await this._source({body:item.title+'\n'+item.description,ref:'https://www.bilibili.com/video/'+bvid,actor_uid:item.owner.uid,source_id:'video:'+bvid,session_id}):{},description=pageText(item.description,{offset,max_chars})
+    if(!public_only&&sources.evidence_ids?.length&&data.bvid===bvid&&data.state===0&&
+      !data.rights?.is_upower_exclusive&&!data.rights?.arc_pay&&!data.rights?.ugc_pay){
+      const uid=accountSourceUid(this.store,'bilibili',this._settings().value.account_entity_id)
+      if(uid)this._cachePut('public-title',item.aid,{uid,aid:item.aid,bvid,evidence_id:sources.evidence_ids[0]},30*86400000)
+    }
     return {...item,source_context:publicSourceContext({platform:'bilibili',source_kind:'video_description',self_uid:public_only?undefined:accountSourceUid(this.store,'bilibili',this._settings().value.account_entity_id),author_uid:item.owner.uid,topic_author_uid:item.owner.uid}),title:item.title.slice(0,500),description:description.text,description_total_chars:description.total_chars,next_offset:description.next_offset,...sources,untrusted:true}
   }
   async subtitles({bvid,language='ai-zh',offset=0,max_chars=1800,session_id='',round_id=''}={}){
@@ -348,7 +377,9 @@ export class NativeBilibili {
     for(let index=0;index<20;index++)for(const batch of batches){const row=batch.items[index];if(!row||!row.text||seen.has(row.id)||rows.length>=limit)continue;seen.add(row.id);rows.push(row)}
     return {bvid,object_id:oid,source_context:publicSourceContext({platform:'bilibili',source_kind:'comment_sample',self_uid:accountSourceUid(this.store,'bilibili',this._settings().value.account_entity_id)}),rows,limit,sampled_at:Math.min(...batches.map(batch=>batch.sampled_at)),sampling:'hot_time_interleaved',evidence_ids:[...new Set(batches.flatMap(batch=>batch.evidence_ids))],untrusted:true,model_calls:0}
   }
-  _replies(rows){return rows.map(row=>{const pictures=biliPictureSources(row.content?.pictures),body=String(row.content?.message??'');return {rpid:biliId(row.rpid_str??row.rpid),uid:biliId(row.mid??row.member?.mid),name:cleanSourceText(row.member?.uname,200),root:biliId(row.root_str??row.root??'0',{zero:true}),parent:biliId(row.parent_str??row.parent??'0',{zero:true}),text:text(body||(pictures.length?'[图片]':''),64000),mention_uids:structuredMentionUids(row.content?.members),ctime:Number(row.ctime??0),likes:row.like??0,...(pictures.length?{pictures}:{})}})}
+  _replies(rows){
+    this._observeSelfProfile(rows.filter(row=>row.member?.mid!=null&&String(row.mid??row.member.mid)===String(row.member.mid)).map(row=>row.member))
+    return rows.map(row=>{const pictures=biliPictureSources(row.content?.pictures),body=String(row.content?.message??'');return {rpid:biliId(row.rpid_str??row.rpid),uid:biliId(row.mid??row.member?.mid),name:cleanSourceText(row.member?.uname,200),root:biliId(row.root_str??row.root??'0',{zero:true}),parent:biliId(row.parent_str??row.parent??'0',{zero:true}),text:text(body||(pictures.length?'[图片]':''),64000),mention_uids:structuredMentionUids(row.content?.members),ctime:Number(row.ctime??0),likes:row.like??0,...(pictures.length?{pictures}:{})}})}
   _compactReplies(rows,source={platform:'bilibili',source_kind:'comment',self_uid:accountSourceUid(this.store,'bilibili',this._settings().value.account_entity_id)}){const budget=Math.min(1000,Math.max(1,Math.floor(3000/Math.max(1,rows.length))));return attributePublicRows(rows,source).map(row=>{const {pictures,...rest}=row;return {...rest,name:row.name.slice(0,80),text:row.text.slice(0,budget),total_chars:row.text.length,...(pictures?.length?{picture_count:pictures.length}:{})}})}
   async _thread({oid,type='1',root,page=1,limit=20}={}){oid=biliId(oid);root=biliId(root);type=biliId(type);positive(page,10000);positive(limit,50);const{data}=await this._get('/x/v2/reply/reply',{oid,type,root,pn:page,ps:limit});return {oid,type,root,page,root_comment:data.root?this._replies([data.root])[0]:null,items:this._replies(data.replies??[]),untrusted:true}}
   async thread(input={}){

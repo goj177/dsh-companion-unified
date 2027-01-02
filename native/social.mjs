@@ -129,6 +129,8 @@ export class NativeSocial {
       .map(({target_json,trigger})=>({target:JSON.parse(target_json),trigger}))
   }
   completeTiebaIncomingTarget(kind,target,context={}){
+    if(kind==='tieba.reply'&&isPlainObject(target)&&context.owner_authorized===true)
+      return this.providers.tieba?.completeReadFloor?.(target,context)??target
     if(kind!=='tieba.reply'||!isPlainObject(target)||Object.hasOwn(target,'reply_uid')||!target.sub_reply_id||
       context.platform!=='tieba'||context.autonomous!==true||context.owner_authorized===true||context.can_manage===true||
       context.manual===true||typeof context.task_id!=='string'||!context.task_id)return target

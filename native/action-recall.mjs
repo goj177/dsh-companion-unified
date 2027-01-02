@@ -122,8 +122,14 @@ function projectAction(store,row,textLimit){
     (typeof receipt.visible==='boolean'?{public_visible:receipt.visible}:verified==='exact_server_readback'?{public_visible:true}:{})):{}
   const stamp=metadata.created_at_is_import_time===true&&!validTime(metadata.source_created_at)?undefined:row.created_at
   const safeStatus=!verified&&['confirmed','completed'].includes(status)?'proof_missing':status
+  // Only expose the known, locally generated diagnosis. Arbitrary transport errors
+  // can contain remote text or private details and are deliberately excluded.
+  const rootTargetError='帖子主题楼没有可用楼中楼，明确指定的目标不会改发新楼；评论帖子主题应不带post_id'
+  const rootTargetFailure=kind==='tieba.reply'&&status==='blocked'&&metadata.network_started===false&&metadata.last_detail===rootTargetError
   return {
     action_id:row.id,platform:row.platform,kind,result,status_label,record_status:safeStatus,
+    ...(rootTargetFailure?{failure_reason:rootTargetError,network_started:false,
+      recovery_hint:'如主人要求评论主题，应先核对帖子和主楼，再以 target={bar,thread_id} 新建一楼；明确要求楼中楼时不得改发。原动作未提交，不会因等待自动修复。'}:{}),
     ...(stamp===undefined?{}:{created_at:stamp}),...(validTime(row.confirmed_at)&&verified?{confirmed_at:row.confirmed_at}:{}),
     ...(conversation?{conversation}:{}),...(target.bar?{bar:safeText(target.bar,120)}:{}),...(target.title?{title:safeText(target.title,180)}:{}),
     ...(thread_id?{thread_id}:{}),...(parent_post_id?{parent_post_id}:{}),...(sub_reply_id?{sub_reply_id}:{}),...readback,

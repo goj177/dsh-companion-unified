@@ -3,6 +3,7 @@ import {isPlainObject} from './contracts.mjs'
 const SOURCE='native_workflow_control'
 const CHANNELS=['qq','bilibili','tieba','activity']
 const OFFLINE_TOOLS='offline_tools'
+const PUBLIC_TOOLS='public_tools'
 export const ORIGIN_REMINDER_BIND_COMMAND='将当前会话设为延期提醒会话'
 export const isOriginReminderSessionId=value=>typeof value==='string'&&/^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(value)
 const MAX_TIME=8_640_000_000_000_000
@@ -16,6 +17,7 @@ function startupSettings(options){
 
 function verifySettings(value){
   if(!isPlainObject(value)||!Number.isSafeInteger(value.revision)||value.revision<1||typeof value.enabled!=='boolean'||
+    (value[PUBLIC_TOOLS]!==undefined&&typeof value[PUBLIC_TOOLS]!=='boolean')||
     (value[OFFLINE_TOOLS]!==undefined&&typeof value[OFFLINE_TOOLS]!=='boolean')||
     (value.enabled_at!==undefined&&value.enabled_at!==null&&!epoch(value.enabled_at))||
     !isPlainObject(value.channels)||Object.keys(value.channels).length!==CHANNELS.length||
@@ -63,6 +65,7 @@ export class NativeWorkflowControls{
   status({active=false,editable=false,platforms={}}={}){
     const {revision,enabled,channels}=this.value,now=this.now(),target=this._originReminderSelection()
     return {revision,enabled,active,editable:editable&&this.readable,compare_available:this.startup.allowCompare===true,
+      public_tools:{enabled:this.value[PUBLIC_TOOLS]===true,active:active&&this.value[PUBLIC_TOOLS]===true},
       offline_tools:{enabled:this.value[OFFLINE_TOOLS]===true,active:active&&this.value[OFFLINE_TOOLS]===true},
       origin_reminder:{configured:!!target,active:!!target&&active,source:target?(this.value.origin_reminder===undefined?'startup':'local'):'unset'},
       channels:Object.fromEntries(CHANNELS.map(channel=>{
@@ -120,8 +123,8 @@ export class NativeWorkflowControls{
       this._update(expected_revision,current=>current.origin_reminder===null?null:{...current,origin_reminder:null})
       return
     }
-    if(key===OFFLINE_TOOLS&&typeof enabled==='boolean'){
-      this._update(expected_revision,current=>(current[OFFLINE_TOOLS]===true)===enabled?null:{...current,[OFFLINE_TOOLS]:enabled})
+    if((key===OFFLINE_TOOLS||key===PUBLIC_TOOLS)&&typeof enabled==='boolean'){
+      this._update(expected_revision,current=>(current[key]===true)===enabled?null:{...current,[key]:enabled})
       return
     }
     if(typeof enabled!=='boolean'||(key!=='enabled'&&!CHANNELS.includes(key)))throw new Error('工作流开关参数无效')

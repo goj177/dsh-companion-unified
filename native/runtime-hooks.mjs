@@ -1,7 +1,7 @@
 import {scopedPeopleSummaryTool} from './tools.mjs'
 import { NativeStore } from './store.mjs'
 import { NativeProfileService } from './profile-service.mjs'
-import { NativeMemoryRuntime } from './memory-runtime.mjs'
+import { NativeMemoryRuntime,isNativeMemorySnapshot } from './memory-runtime.mjs'
 import {identifyGameWiki} from './game-wiki.mjs'
 import { isPlainObject,stringifyJson } from './contracts.mjs'
 import { valleyDecision } from '../policy.mjs'
@@ -15,6 +15,10 @@ import {TIEBA_EMOTE_CHOICE_GUIDE} from './tieba-content.mjs'
 import {tiebaPrivateOperatorGuide} from './tieba-public-events.mjs'
 import {cutoffSessionMessages,historyStart} from './history-window.mjs'
 import {isForeignSubagent} from './platform-windows.mjs'
+import {admittedHumanSources} from './input-sources.mjs'
+import {semanticMessageText,isPeerRecallQuestion} from './memory-query.mjs'
+import {sharedPeerContext} from './peer-recall.mjs'
+import {sharedPublicRecall,sharedTopicHint} from './shared-recall.mjs'
 import {nativeSelfIdentity,checkSelfPublication,selfQuestionHint} from './self-identity.mjs'
 import {randomUUID} from 'node:crypto'
 
@@ -49,11 +53,40 @@ const memoryOnly=new Set([...maintenanceRead,'memory_remember'])
 const qqAnswers=new Set([...maintenanceRead,'companion_self_check','game_wiki_search','qq_read_asset','memory_remember','memory_update','companion_learning','companion_mood','companion_diary','companion_expression','qq_send_image','qq_send_voice','qq_send_video','qq_send_forward','search_meme_wiki','companion_research'])
 const optional=(port,method,...args)=>typeof port?.[method]==='function'?port[method](...args):undefined
 const short=(value,limit)=>{if(value===undefined||value===null)return '';if(typeof value!=='string')throw new Error('原生上下文callback必须同步返回文本');return value.length<=limit?value:''}
+const freshHint=(_name,render)=>render()
+
+// DSH assembles once before admission and refreshes just before each model
+// request. Only the latter has the caller and the current learning query.
+function dialogueHints(entry,input,task,store,memory,historySince){
+  if(!entry)return freshHint
+  const {platform,context}=input
+  if(platform===null||context.memory_only||historySince||task?.maintenance_kind||task?.batch.kind==='activity.explore'){
+    entry.hints=null
+    return freshHint
+  }
+  const settings=store.getDocument('settings')?.value,mood=store.getDocument('mood')?.value
+  const tieba=store.getDocument(settings?.platform_document_ids?.tieba??'tieba')?.value.tieba
+  // Only permissions/configuration invalidate a turn. State revisions, usage
+  // counters and changes to the contact ranking must not invalidate it.
+  const scope=JSON.stringify([platform,context,task?.batch.id,memory._policy(context,'read'),
+    settings?.enabled,settings?.familiarity,settings?.platform_document_ids,settings?.speech_document_id,
+    mood?.enabled,mood?.policy?.inject_mode,store.getDocument('hormone')?.revision,
+    store.getDocument('learning')?.value.enabled,store.getDocument('learning-loop')?.revision,
+    store.getDocument(settings?.speech_document_id??'speech')?.revision,tieba?.learning?.excluded_bars,tieba?.permissions?.images])
+  if(!entry.hints||entry.scope!==scope){entry.scope=scope;entry.hints=new Map()}
+  return (name,render,target)=>{
+    const previous=entry.hints.get(name)
+    if(previous&&previous.target===target)return previous.value
+    const value=render()
+    entry.hints.set(name,{target,value})
+    return value
+  }
+}
 /** Native services only. The caller registers publication/social tools; these
  * hooks bind real SDK sources, apply monotonic execution guards and assemble
  * stable persona plus a small task-related context. */
 export function installNativeRuntimeHooks(ctx,options={}){
-  fields(options,['store','profiles','people','memory_runtime','qq','activity','session_runner','money_budget','mood','affect','speech','references','learning','social','interest_context','interest_tool_available','commitment_context','commitment_tool_available','research_tool_available','drawing_tool_available','self_action_context','self_action_verify_stream','host_context_resolver','persona_resolver','qq_current_authority','qq_group_operator_authority','qq_moderation_authority','qq_moderation_lookup_authority','qq_management_authority','qq_publication_authority','maintenance_guard','tool_profile','on_image_viewed','now','register_memory_tools','register_profile_tool','register_image_tool','channel_model','channel_workflow_available','enabled_channel_modules','autonomous_public_read_platforms','local_command_response','local_people_context'])
+  fields(options,['store','profiles','people','memory_runtime','qq','activity','session_runner','money_budget','mood','affect','speech','references','learning','social','interest_context','interest_tool_available','commitment_context','commitment_tool_available','research_tool_available','drawing_tool_available','self_action_context','self_action_verify_stream','host_context_resolver','persona_resolver','qq_current_authority','qq_group_operator_authority','qq_moderation_authority','qq_moderation_lookup_authority','qq_management_authority','qq_publication_authority','maintenance_guard','tool_profile','on_image_viewed','now','register_memory_tools','register_profile_tool','register_image_tool','channel_model','channel_workflow_available','enabled_channel_modules','autonomous_public_read_platforms','local_command_response','local_people_context','workflow_development_session'])
   const {store,profiles,memory_runtime:memory,qq,session_runner:runner}=options
   if(!(store instanceof NativeStore)||!(profiles instanceof NativeProfileService)||!(memory instanceof NativeMemoryRuntime)||profiles.store!==store||memory.store!==store)throw new Error('运行钩子必须使用同一NativeStore的原生人设和记忆服务')
   if(options.local_command_response!==undefined&&typeof options.local_command_response!=='function')throw new Error('本机命令回执必须由可信宿主提供')
@@ -67,6 +100,7 @@ export function installNativeRuntimeHooks(ctx,options={}){
   const now=options.now??store.now,disposers=[],oldResolver=memory.context_resolver,hostContexts=new Map()
   let warned=false
   const boundedRequests=new WeakSet()
+  const turnHints=new WeakMap()
   const warn=()=>{if(!warned){warned=true;try{ctx.logger?.warn?.('原生上下文有一项暂不可用；未重放任务或发送。')}catch{}}}
   const affect=(method,...args)=>{try{return optional(options.affect,method,...args)}catch{warn();return undefined}}
   const learning=(method,...args)=>{try{return optional(options.learning,method,...args)}catch{warn();return undefined}}
@@ -123,7 +157,7 @@ export function installNativeRuntimeHooks(ctx,options={}){
   }})
   if(options.channel_workflow_available)section({name:'companion:channel-workflow-guide',order:142,text:({agent}={})=>
     options.channel_workflow_available(agent)!==true?'':publicTiebaIncoming(runner?.task(sidOf(agent)))?
-      '贴吧公开来信按当前任务的接话规则决定回复或跳过。companion_channel_decision 只在核对事件、申请延期或使用已批准的处理工具时使用。':'本轮已关联渠道任务。先用 companion_channel_decision 的 list 核对原事件。要回复、明确婉拒或执行自主行动时，先为正确的原事件登记决定。QQ 当前会话文字回复只输出正文，其他操作才按权限使用原渠道工具。只继续了解或沉默也可以登记。'})
+      '贴吧公开来信按当前任务的接话规则决定回复或跳过。companion_channel_decision 只在核对事件、申请延期、开发或调用处理工具时使用。':'本轮已关联渠道任务。先用 companion_channel_decision 的 list 核对原事件。自己的目标缺少工具且 build_tool_available 时可以主动 build_tool，续接后查 generated_tool 并用 invoke_tool。要回复、明确婉拒或执行自主行动时，先为正确的原事件登记决定。QQ 当前会话文字回复只输出正文，其他操作才按权限使用原渠道工具。只继续了解或沉默也可以登记。'})
   const memoryGuide=({agent}={})=>{
     const task=runner?.task(sidOf(agent))
     if(task?.maintenance_kind==='people')return ''
@@ -158,17 +192,22 @@ export function installNativeRuntimeHooks(ctx,options={}){
       }
       if(runner?.task(sidOf(agent))?.study_closing)lines.push('【本轮收尾】本轮已取得11帖真实阅读来源，并已有原生发表动作。现在只用一句简短自然的话结束，不再浏览、学习或调用工具。已准备动作仍走原发表队列；未确认的动作不能声称已发表。')
       const task=runner?.task(sidOf(agent)),tiebaExplore=input.platform==='tieba'&&task?.batch.kind==='activity.explore'&&!task.study_closing&&!sourceReview(agent)&&!resolved.memory_only
+      const once=dialogueHints(turnHints.get(agent?.session),input,task,store,memory,history_since)
       if(tiebaExplore){
         lines.push(short(affect('context',input,{current:true})??optional(options.mood,'context',input),240))
         try{lines.push(short(options.interest_context?.(input),440))}catch{warn()}
       }
       if(input.platform!==null&&!resolved.memory_only&&!sourceReview(agent)&&task?.maintenance_kind!=='people'&&!history_since){
         try{lines.push(short(options.self_action_context?.(input),640))}catch{warn()}
-        if(options.people?.context){const familiar=Object.fromEntries(['session_id','workspace_id','platform','conversation_id','actor_uid','actor_entity_id','owner_authorized','include_secret','read_memory'].filter(key=>resolved[key]!==undefined).map(key=>[key,resolved[key]]));familiar.public_summary_enabled=store.getDocument('settings')?.value.familiarity?.public_summary_enabled===true;lines.push(short(options.people.context(familiar),180))}
-        const learned=learning('context',input)??''
-        if(!tiebaExplore)lines.push(short(affect('context',input)??optional(options.mood,'context',input),240))
+        if(options.people?.context)lines.push(once('people',()=>{
+          const familiar=Object.fromEntries(['session_id','workspace_id','platform','conversation_id','actor_uid','actor_entity_id','owner_authorized','include_secret','read_memory'].filter(key=>resolved[key]!==undefined).map(key=>[key,resolved[key]]))
+          familiar.public_summary_enabled=store.getDocument('settings')?.value.familiarity?.public_summary_enabled===true
+          return short(options.people.context(familiar),180)
+        }))
+        const learned=once('learning',()=>short(learning('context',input),1000))
+        if(!tiebaExplore)lines.push(once('affect',()=>short(affect('context',input)??optional(options.mood,'context',input),240)))
         lines.push(short(optional(options.references,'context',input),360),short(optional(options.speech,'context',input),120))
-        lines.push(short(learned,1000),short(optional(options.social,'context',input),380))
+        lines.push(learned,short(optional(options.social,'context',input,once),380))
         if(!tiebaExplore)try{lines.push(short(options.interest_context?.(input),440))}catch{warn()}
         try{lines.push(short(options.commitment_context?.(input),180))}catch{warn()}
       }
@@ -183,7 +222,7 @@ export function installNativeRuntimeHooks(ctx,options={}){
   if(options.register_memory_tools!==false)for(const tool of memory.tools())register(tool)
   const jsonOutput={schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:stringifyJson(value)}]}
   const numericId={type:'string',pattern:'^[1-9][0-9]{0,29}$'}
-  register({name:'companion_self_check',description:'只读核对自己的身份。QQ 只能填已知的 author_uid，不返回 QQ 号码和聊天。贴吧、B站核对公开发言。填截图里连续的原文 quote（至少6个字）或本人帖子、回复的发表编号 publication_id。贴吧主题编号单独填 thread_id。作者 UID 清楚时填 author_uid。原句查最近300条，未命中不能断言没发过。',
+  register({name:'companion_self_check',description:'只读核对自己的身份。QQ 只能填已知的 author_uid，不返回 QQ 号码和聊天。贴吧、B站只填平台可查自己的公开账号。账号归属看 account_status，具体发言看 publication_status，后者未核实不能否认已绑定账号。填截图里连续的原文 quote（至少6个字）或本人帖子、回复的发表编号 publication_id。贴吧主题编号单独填 thread_id。作者 UID 清楚时填 author_uid。原句查近期回执及关键词索引，未命中不能断言没发过。',
     parameters:{type:'object',additionalProperties:false,required:['platform'],properties:{platform:{type:'string',enum:['qq','tieba','bilibili']},quote:{type:'string',maxLength:180},publication_id:numericId,thread_id:numericId,author_uid:numericId}},output:jsonOutput,
     async execute(args,exec){
       if(!identityAllowed(exec?.agent))throw Error('当前会话不可核对跨平台发言')
@@ -270,7 +309,7 @@ export function installNativeRuntimeHooks(ctx,options={}){
       const index=tools.findIndex(tool=>tool.name==='companion_channel_decision')
       const tool=tools[index],properties=tool?.parameters?.properties
       if(properties?.decision)tools[index]={...tool,
-        description:'核对原事件用 operation=list。回复和跳过依照本轮的贴吧接话规则。defer_available 为真时可用 decide 延期，decision 填 defer，附 due_at 和 reason。build_tool 或 invoke_tool 仅按 list 返回的可用能力与授权使用。',
+        description:'核对原事件用 operation=list。回复和跳过依照本轮的贴吧接话规则。defer_available 为真时可用 decide 延期，decision 填 defer，附 due_at 和 reason。需要新工具时 list 查看 build_tool_available 和 public_tools_authorized。build_tool 的 tool_spec 可用 access.reads 指定 public_https 的固定公开地址或 tieba_user_threads 的作者 UID，input_field 为必填字符串字段。只提交公开来源及合成样例，禁止外传私人资料。续接后按 generated_tool 调用 invoke_tool。',
         parameters:{...tool.parameters,properties:{...properties,decision:{...properties.decision,enum:['defer']}}}}
     }
     const off=[scoped.restrict({allow:tools.map(tool=>tool.name).filter(name=>globalNames.has(name))})]
@@ -367,22 +406,64 @@ export function installNativeRuntimeHooks(ctx,options={}){
     if(decision?.kind!=='enter'||signal?.aborted)return decision
     affect('admit',agent,decision.messages??messages,{context:context({agent}),task:runner?.task(sid),memory,qq,turn})
     learning('admit',agent,decision.messages??messages,{context:context({agent}),task:runner?.task(sid),memory,qq,turn})
+    if(agent?.session&&Number.isSafeInteger(turn)&&(turnHints.get(agent.session)?.turn!==turn||
+      messages.some(message=>['user','plugin:companion-qq','plugin:companion-autonomy'].includes(message?.source?.kind))))
+      turnHints.set(agent.session,{turn})
     const shaped=memory.beforeFetch(agent,decision,{refresh:task?.reused===true&&step===1})
-    // The SDK assembles its system prompt before binding a sender. Use only
-    // the admitted human input, never the previous turn or a queued sender.
+    // Freeze the sender before looking up another platform. In particular a
+    // group member waiting in the inbox cannot influence the current lookup.
     if(step===1)try{
       const resolved=memory.context({agent})
-      if(!identityAllowed(agent)||!['qq','tieba','bilibili'].includes(resolved.platform))return shaped
-      const source=resolved.platform==='qq'?memory._automaticSource(agent,decision.messages,resolved):null
-      const inbound=task?.input_bound&&task.batch.kind==='activity.incoming'&&task.batch.tasks.length===1?task.batch.tasks[0]:null
-      const raw=source?.raw??inbound?.body
-      if(!raw)return shaped
-      const hint=selfQuestionHint(store,raw,source?.anchor?.content?.some?.(item=>item.type==='image')===true)
-      if(hint){
-        const messages=[...shaped.messages],anchor=source?.anchor??decision.messages.find(m=>m.source?.request_id===task?.request_id)
-        const index=messages.indexOf(anchor)
-        if(index>=0)messages.splice(index,0,{id:'memory-snapshot:'+randomUUID(),role:'user',content:[{type:'text',text:hint}],source:{kind:'plugin:companion-memory',form:'snapshot',evidence_ids:[]}})
-        return {...shaped,messages}
+      if(!identityAllowed(agent))return shaped
+      let raw,anchor
+      if(task){
+        if(!task.input_bound||task.batch.kind!=='activity.incoming'||task.done||task.batch.platform!==resolved.platform)return shaped
+        anchor=decision.messages.find(m=>m.role==='user'&&m.source?.kind==='plugin:companion-autonomy'&&
+          m.source.activity_task_id===task.batch.id&&m.source.request_id===task.request_id)
+        const inputs=admittedHumanSources({store,agent,context:resolved,task,memory,qq})
+        if(!anchor||!inputs.length||inputs.length!==task.batch.tasks.length||
+          inputs.some(i=>i.platform!==resolved.platform||!i.actor_uid||i.actor_uid!==resolved.actor_uid||
+            i.actor_entity_id!==resolved.actor_entity_id||i.conversation_id!==resolved.conversation_id))return shaped
+        raw=inputs.map(i=>semanticMessageText(i.text,resolved)).join('\n')
+      }else if(resolved.platform==='qq'){
+        const source=memory._automaticSource(agent,decision.messages,resolved)
+        raw=source?.raw;anchor=source?.anchor
+      }else if(resolved.platform==='harness'&&resolved.owner_authorized&&resolved.conversation_id==='local-owner'){
+        const source=memory._automaticSource(agent,decision.messages,resolved)
+        if(source?.kind!=='host_user'||!messages.includes(source.anchor))return shaped
+        raw=source.raw;anchor=source.anchor
+      }
+      if(!raw||!anchor)return shaped
+      const index=shaped.messages.indexOf(anchor)
+      if(index<0)return shaped
+      const policy=memory.settings().memory??{},cap=Math.min(memory.max_injection_chars,policy.max_injection_chars??1800,1800)
+      const hints=[],add=line=>{if(line&&[...hints,line].join('\n').length<=cap)hints.push(line)}
+      if(resolved.platform==='harness'&&resolved.owner_authorized&&
+        (platform(agent)==='tieba'||/贴吧|吧友/u.test(raw))&&options.enabled_channel_modules?.().includes('tieba')&&
+        /个人主页|主页查|主页看|新发.{0,6}帖|发.{0,4}(?:新帖|主题帖)|今天.{0,10}发.{0,4}帖/u.test(raw)&&!/只查本地|不要联网|仅本地/u.test(raw))
+        add('【按作者查帖】已提供 companion_read，platform=tieba，operation=user_threads，args 填 uid 和 day（今天用 today）。用已核实的贴吧作者 UID，只有昵称先查 system.person_identity。找到后再用 thread 打开主楼核对，未读到正文不代写。无需自建工具或打开网页版。')
+      add(selfQuestionHint(store,raw,anchor.content?.some?.(item=>item.type==='image')===true))
+      if(policy.hit_limit!==0)try{
+        const peer=store.readSnapshot(()=>sharedPeerContext(store,resolved,raw,{now:now()}))
+        add(peer)
+        if(!resolved.owner_authorized&&isPeerRecallQuestion(raw))
+          add('【核对来者】只依据能核对到当前来者的记录回答。没有双方往来依据时，不把其他人的经历认作双方的约定。')
+      }catch{warn()}
+      if(policy.hit_limit!==0)try{
+        add(store.readSnapshot(()=>sharedPublicRecall(store,resolved,raw,{now:now(),limit:policy.hit_limit})))
+        add(store.readSnapshot(()=>sharedTopicHint(store,resolved,raw,now())))
+      }catch{warn()}
+      if(hints.length){
+        const shapedMessages=[...shaped.messages],prior=shapedMessages[index-1]
+        // Reuse our own new snapshot, since a history cutoff retains only
+        // the one immediately preceding the current user message.
+        if(isNativeMemorySnapshot(prior)&&!decision.messages.includes(prior)){
+          for(const line of prior.content[0].text.split('\n'))add(line)
+          shapedMessages[index-1]={...prior,content:[{type:'text',text:hints.join('\n')}]}
+        }else{
+          shapedMessages.splice(index,0,{id:'memory-snapshot:'+randomUUID(),role:'user',content:[{type:'text',text:hints.join('\n')}],source:{kind:'plugin:companion-memory',form:'snapshot',evidence_ids:[]}})
+        }
+        return {...shaped,messages:shapedMessages}
       }
     }catch{warn()}
     return shaped
@@ -401,6 +482,15 @@ export function installNativeRuntimeHooks(ctx,options={}){
     const task=runner?.task(request?.sessionId),chat=qq?.chatForSession(request?.sessionId)
     return (async function*(){
       let loop=false,sdk;try{sdk=await runner?.controller?.sdk?.();loop=sdk?.isAgentLoopRequest?.(request)===true}catch{warn()}
+      if(options.workflow_development_session?.(request.sessionId)&&Array.isArray(request.tools)&&request.tools.length){
+        const clean=Object.freeze({...request,tools:Object.freeze([])})
+        boundedRequests.add(clean)
+        if(loop)sdk?.markAgentLoopRequest?.(clean)
+        const llm=ctx.get?.('llm')??ctx.llm
+        if(typeof llm?.stream!=='function')throw new Error('开发会话无法安全限制模型工具')
+        yield* llm.stream(clean)
+        return
+      }
       if(loop&&!task&&!chat){
         const response=options.local_command_response?.(request)
         if(typeof response==='string'&&response){
@@ -410,7 +500,14 @@ export function installNativeRuntimeHooks(ctx,options={}){
         }
       }
       let deliver=next,active=request
-      if(loop&&Array.isArray(request.messages)&&!task?.maintenance_kind){
+      // New SDKs can add agent-local tools after prompt assembly. Match the
+      // execution guard at the final request boundary for closed maintenance.
+      if(loop&&task?.maintenance_kind&&Array.isArray(request.tools)){
+        const agent=runner.controller.get(request.sessionId)
+        const names=agent&&allowed(agent)
+        const tools=request.tools.filter(tool=>names?.has(tool.name))
+        if(tools.length!==request.tools.length)active=Object.freeze({...request,tools:Object.freeze(tools)})
+      }else if(loop&&Array.isArray(request.messages)&&!task?.maintenance_kind){
         const agent=runner?.controller?.get(request.sessionId)??ctx.get?.('agents')?.get(request.sessionId),since=agent&&platform(agent)!==null?historyStart(store):0
         let person
         if(!task&&!chat&&!since&&typeof sdk?.createUserMessage==='function'){
@@ -422,16 +519,18 @@ export function installNativeRuntimeHooks(ctx,options={}){
           if(person)messages=[...messages,sdk.createUserMessage({source:{kind:'plugin:companion-person-lookup'},content:[{type:'text',text:person.text}]})]
           if(task?.shared_window&&!messages.some(message=>message.source?.request_id===task.request_id))throw new Error('贴吧同窗请求缺少当前活动输入，未调用模型')
           if(messages!==visible||visible.length!==request.messages.length){
-            const llm=ctx.get?.('llm')??ctx.llm
-            if(typeof llm?.stream!=='function')throw new Error('模型历史过滤需要原生 LLM 请求入口')
             const {toolHistory,...rest}=request
             const tools=person?.localOnly&&Array.isArray(request.tools)?localPeopleTools(request.tools):request.tools
             active=Object.freeze({...rest,...(tools?{tools}:{}),messages:Object.freeze(messages)})
-            boundedRequests.add(active)
-            sdk?.markAgentLoopRequest?.(active)
-            deliver=()=>llm.stream(active)
           }
         }
+      }
+      if(active!==request){
+        const llm=ctx.get?.('llm')??ctx.llm
+        if(typeof llm?.stream!=='function')throw new Error('模型上下文过滤需要原生 LLM 请求入口')
+        boundedRequests.add(active)
+        sdk?.markAgentLoopRequest?.(active)
+        deliver=()=>llm.stream(active)
       }
       const through=task?(start=>runner.stream(active,start,{is_loop_request:loop})):undefined
       const money=options.money_budget
@@ -448,6 +547,7 @@ export function installNativeRuntimeHooks(ctx,options={}){
     })()
   })
   on('session/event',(session,event)=>{
+    if(event.type==='turn/start'||event.type==='turn/end')turnHints.delete(session)
     try{
       const boundContext=context({agent:{session}}),boundTask=runner?.task(sidOf(session))
       affect('onEvent',session,event,{context:boundContext,task:boundTask})

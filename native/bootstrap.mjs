@@ -1,3 +1,4 @@
+import {insideDirectory,windows,windowsLocalPath} from './private-files.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,7 +13,8 @@ export function nativePaths({data_home,dsh_home,runtime_root}={}){
   const dsh=path.resolve(dsh_home??process.env.DSH_HOME??path.join(os.homedir(),'.dsh'))
   const root=path.resolve(data_home??process.env.DSH_COMPANION_HOME??path.join(dsh,'companion'))
   const runtime=path.resolve(runtime_root??path.join(path.dirname(root),'companion-runtime'))
-  if(root===runtime||root.startsWith(runtime+path.sep)||runtime.startsWith(root+path.sep))throw new Error('资料目录和运行环境必须独立')
+  if(windows&&(!windowsLocalPath(root)||!windowsLocalPath(runtime)))throw new Error('资料目录和运行环境需要本地绝对路径')
+  if(insideDirectory(root,runtime)||insideDirectory(runtime,root))throw new Error('资料目录和运行环境必须独立')
   return {root,runtime,store_file:path.join(root,'companion.sqlite'),guard_file:path.join(runtime,'installation-'+hash(root)+'.json')}
 }
 

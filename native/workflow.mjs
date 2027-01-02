@@ -24,7 +24,7 @@ const artifactCommands = {approve:'允许启用工具', deny:'拒绝启用工具
 const operations = ['status','decide','build','invoke','read_result',...Object.keys(artifactCommands),'cancel','wake','cancel_wake','check_wake','read_wake']
 const platformUid = value => typeof value==='string' && /^[1-9]\d{0,99}$/u.test(value)
 const argsFor = {
-  status:[], decide:['decision','reason'], build:['before','after','tool_spec','input','catalog_module','reason'], invoke:['artifact_id'],
+  status:[], decide:['decision','reason'], build:['before','after','tool_spec','input','catalog_module','reason','tieba_priority'], invoke:['artifact_id'],
   approve:['artifact_id'], deny:['artifact_id'], revoke:['artifact_id'], read_result:['artifact_id'], cancel:['event_id'], wake:['event_id','revision','due_at','reason','snapshot_id'],
   cancel_wake:['event_id','revision'], check_wake:[], read_wake:[],
 }
@@ -72,8 +72,9 @@ export class NativeWorkflow {
   #turns = new Map()
   #invocations = new Map()
   #commitmentReminderCursor = 0
-  constructor({file, now=Date.now, options, host, assets, holder, enabled, idle, ownerIdle=idle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, mcp, activeOwner=()=>true, autoEnableOffline=()=>false, warn=()=>{}}) {
-    Object.assign(this, {file, now, options, host, assets, holder, enabled, idle, ownerIdle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, activeOwner, autoEnableOffline, warn})
+  constructor({file, now=Date.now, options, host, assets, holder, enabled, idle, ownerIdle=idle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, tiebaQueue, mcp, activeOwner=()=>true, autoEnableOffline=()=>false, autoEnablePublic=()=>false, warn=()=>{}}) {
+    this.tiebaQueue=tiebaQueue
+    Object.assign(this, {file, now, options, host, assets, holder, enabled, idle, ownerIdle, schedule, readWake, readPublicResource, resumeOrigin, originSession, originReminderSelection, originToolAuthority, commitmentReminders, activeOwner, autoEnableOffline, autoEnablePublic, warn})
     this.mcp = mcp ?? new NativeWorkflowMcp({artifactDirectory:join(dirname(file),'workflow-artifacts'),
       ...Object.fromEntries(['docker','image','socket'].filter(key=>options[key]!==undefined).map(key=>[key,options[key]]))})
   }
@@ -164,6 +165,8 @@ export class NativeWorkflow {
     const turn = this.#turns.get(sessionId)
     const internal = turn?.kind ? turn : undefined
     if (internal && (owner || internal.kind==='mixed')) throw new Error('当前唤醒上下文混入了其他消息')
+    if(Object.hasOwn(args,'tieba_priority')&&(internal||!owner||!this.tiebaQueue||!args.tool_spec||args.catalog_module!=='tieba'))
+      throw new Error('贴吧插队开发仅限本机主人当前的贴吧工具任务')
     if (internal?.kind==='wake') {
       const source=this.state.getEvent(this.state.getWake(internal.id)?.event_id??'')
       if([originReminderRoute,commitmentReminderRoute].includes(source?.envelope.route)){
@@ -190,7 +193,7 @@ export class NativeWorkflow {
       const continuation = this.state.getContinuation(event?.id??'')
       if (!internal.confirmed || !event || event.envelope.session_id!==sessionId || continuation?.request_id!==internal.source.request_id ||
           continuation.status!=='completed' || !this.#isCurrent(event)) throw new Error('原任务已失效')
-      if (args.operation==='invoke') return this.#invoke(args, event, continuation)
+      if (args.operation==='invoke') return this.#invoke(args, event, continuation, null, signal)
       if (args.operation==='decide') {
         if (!['read','reply','refuse','silence','stop'].includes(args.decision)) throw new Error('恢复后请选择读取、回应或结束')
         return this.state.recordContinuationDecision(event.id, continuation.request_id, args.decision, string(args.reason,'决定缘由'))
@@ -208,14 +211,15 @@ export class NativeWorkflow {
       if(asset.media_type!=='application/json')throw new Error('私有工具结果格式无效')
       return {result_asset_id:saved,output:JSON.parse(Buffer.from(asset.bytes).toString('utf8')),untrusted_source:true}
     }
-    if (args.operation==='status') return {enabled:true, compare_authorized:this.options.allowCompare===true,offline_tools_authorized:this.autoEnableOffline()===true,
+    if (args.operation==='status') return {enabled:true, compare_authorized:this.options.allowCompare===true,offline_tools_authorized:this.autoEnableOffline()===true,public_tools_authorized:this.autoEnablePublic()===true,
       artifacts:this.state.listArtifacts({owner_scope:scope,session_id:sessionId,limit:20})
         .map(({id,event_id,status,body})=>{
           const event=this.state.getEvent(event_id)
           const current=['pending','approved'].includes(status)&&event?.envelope.route===originToolRoute&&!this.#isCurrent(event)?'stale':status
           return {id,event_id,status:current,
             ...(body.contract_digest?{tool_name:body.tool,description:body.description,fixtures:body.fixtures}:{}),
-            ...(body.access?{requested_permissions:workflowToolAccessLabels(body.access)}:{}),
+            ...(body.tieba_priority?{requested_permissions:['仅从本次已授权贴吧原稿中选择一条插队']}:
+              body.access?{requested_permissions:workflowToolAccessLabels(body.access)}:{}),
             ...(current==='pending'&&body.verified===true?{approve:`${artifactCommands.approve} ${id}`,deny:`${artifactCommands.deny} ${id}`}:{})}
         })}
     if (Object.hasOwn(artifactCommands,args.operation)) {
@@ -261,24 +265,43 @@ export class NativeWorkflow {
       if (!['read','reply','refuse','silence','stop'].includes(args.decision)) throw new Error('不支持的决定')
       return this.state.putDecision({event_id:event.id,expected_revision:decision?.revision??0,kind:args.decision,data:{reason:string(args.reason,'决定缘由')}})
     }
-    return this.#requestBuild(args,event,decision)
+    return this.#requestBuild(args,event,decision,owner)
   }
 
-  #requestBuild(args,event,decision) {
+  #automatic(spec){
+    if(!spec.access)return this.autoEnableOffline()===true
+    const {reads,save_result}=spec.access
+    return !save_result&&!!reads?.length&&reads.every(item=>
+      ['public_https','tieba_user_threads','bilibili_search','bilibili_video'].includes(item.kind))&&this.autoEnablePublic()===true
+  }
+
+  #requestBuild(args,event,decision,owner) {
     const reason=string(args.reason,'开发缘由')
     const previous=decision?.kind==='build_tool'?decision.data:null
     if (Object.hasOwn(args,'catalog_module') && !workflowCatalogModules.includes(args.catalog_module)) throw new Error('MCP 归属模块无效')
     let request,data,automaticApproval=false
     if (Object.hasOwn(args,'tool_spec') || Object.hasOwn(args,'input')) {
       if (Object.hasOwn(args,'before') || Object.hasOwn(args,'after')) throw new Error('新工具和帖文比较必须分别提交')
-      const spec=validateWorkflowToolSpec(args.tool_spec),input=validateWorkflowToolCallerInput(spec,args.input)
+      const spec=validateWorkflowToolSpec(args.tool_spec)
+      let input,binding
+      if(Object.hasOwn(args,'tieba_priority')){
+        if(!this.#manualOwnerSource(event.envelope)||spec.access||spec.inputSchema.properties.queue?.type!=='string'||
+          !spec.inputSchema.required?.includes('queue')||spec.outputSchema.properties.choice?.type!=='integer'||
+          !spec.outputSchema.required?.includes('choice')||Object.keys(spec.outputSchema.properties).length!==1||
+          !args.input||Array.isArray(args.input)||typeof args.input!=='object'||Object.hasOwn(args.input,'queue'))
+          throw new Error('插队工具仅限离线计算，输入需要宿主填充的 queue 字符串，输出只能含整数 choice，真实 input 省略 queue。')
+        binding=this.tiebaQueue.bind(args.tieba_priority,owner)
+        input=validateWorkflowToolInput(spec,{...args.input,queue:this.tiebaQueue.read(binding)})
+        delete input.queue
+      }else input=validateWorkflowToolCallerInput(spec,args.input)
       const contract_digest=workflowToolSpecDigest(spec)
       if (previous && previous.contract_digest!==contract_digest) throw new Error('原任务已有开发决定')
       const catalog_module=args.catalog_module??previous?.catalog_module??'general'
       if (previous && (previous.catalog_module??'general')!==catalog_module) throw new Error('原任务已有 MCP 归属模块')
       request={key:generatedToolKey,operation:spec.name,input:{spec,input}}
+      if(binding)request.input.tieba_priority=binding
       data={tool:spec.name,contract_digest,catalog_module,reason}
-      automaticApproval=!spec.access&&this.autoEnableOffline()===true
+      automaticApproval=this.#automatic(spec)
     } else {
       if (args.before===args.after) throw new Error('请选择两份不同的已读帖文快照')
       if (args.catalog_module!==undefined && args.catalog_module!=='tieba') throw new Error('贴吧帖文比较须归入贴吧模块')
@@ -326,7 +349,7 @@ export class NativeWorkflow {
     const {tool}=this.state.putOriginTool({origin,scope,original,owner_scope,session_id,target_revision:target.revision,expires_at:this.now()+taskLifetime,
       data:{tool:spec.name,contract_digest:workflowToolSpecDigest(spec),catalog_module:original.platform,reason:summary},
       request:{key:generatedToolKey,operation:spec.name,input:{spec}}})
-    const message=!spec.access&&this.autoEnableOffline()===true?'原任务已登记开发。离线工具验证通过后按主人的现有设置启用，再续接原任务。':
+    const message=this.#automatic(spec)?'原任务已登记开发。验证通过后自动启用并续接原任务。':
       '原任务已登记开发，等待主人在本机私有会话决定。'
     return {event_id:origin.id,job_id:tool.id,status:tool.status,message}
   }
@@ -381,7 +404,7 @@ export class NativeWorkflow {
           throw new Error('素材不是当前任务可读取的已登记文本')
         text=Buffer.from(asset.bytes).toString('utf8')
       }else{
-        if(!this.readPublicResource)throw new Error('公开视频读取入口不可用')
+        if(!this.readPublicResource)throw new Error('公开资料读取入口不可用')
         text=await this.readPublicResource({kind:resource.kind,id:resource.id,assertCurrent,signal})
       }
       assertCurrent()
@@ -392,7 +415,7 @@ export class NativeWorkflow {
     return validateWorkflowToolInput(spec,enriched)
   }
 
-  async #invoke(args,event,continuation,originCall) {
+  async #invoke(args,event,continuation,originCall,signal=originCall?.signal) {
     if(event.envelope.route===originToolRoute&&!originCall)throw new Error('请在已经恢复的原活动中调用这个工具')
     const scope = event.envelope.owner_scope, artifact = this.state.getArtifact(string(args.artifact_id,'工具编号'),{owner_scope:scope})
     if (!this.#isCurrent(event) || artifact?.event_id!==event.id || artifact.body.verified!==true ||
@@ -406,6 +429,9 @@ export class NativeWorkflow {
     if (artifact.decision_revision!==decision.revision || resumed.tool_id!==artifact.body.job_id) throw new Error('工具不属于原任务的当前已核验版本')
     const job=this.state.getTool(resumed.tool_id)
     const generated=job?.key===generatedToolKey
+    const binding=job?.input?.tieba_priority
+    if(binding&&(!generated||!this.tiebaQueue||!continuation||originCall||!this.#manualOwnerSource(event.envelope)))
+      throw new Error('插队工具只能在已核验的本机原任务续接中调用')
     let parameters
     if (generated) {
       const spec=validateWorkflowToolSpec(job.input?.spec)
@@ -414,21 +440,33 @@ export class NativeWorkflow {
         throw new Error('工具契约与已核验版本不一致')
       if(!isDeepStrictEqual(spec.access??null,artifact.body.access??null))
         throw new Error('获准的工具权限与已核验版本不一致')
+      if(binding&&spec.access)throw new Error('插队工具不得附加其他访问权限')
       parameters={spec,input:originCall?args.input:job.input.input}
     } else {
       parameters={before:this.#snapshot(decision.data.before,event.envelope),after:this.#snapshot(decision.data.after,event.envelope)}
     }
     const controller=new AbortController()
-    const abort=()=>controller.abort(originCall.signal.reason)
-    originCall?.signal?.throwIfAborted()
-    originCall?.signal?.addEventListener('abort',abort,{once:true})
+    const abort=()=>controller.abort(signal.reason)
+    signal?.throwIfAborted()
+    signal?.addEventListener('abort',abort,{once:true})
     this.#invocations.set(controller,event.id)
     try {
       const assertCurrent=()=>{
         controller.signal.throwIfAborted()
         originCall?.assert_current()
+        if(binding){
+          const turn=this.#turns.get(event.envelope.session_id)
+          if(!turn?.confirmed||turn.source.request_id!==continuation.request_id||artifact.body.auto_priority&&!this.#automatic(parameters.spec))
+            throw new Error('插队工具续接或离线自动授权已失效')
+        }
+        if(artifact.body.auto_public===true&&!this.#automatic(parameters.spec))
+          throw new Error('公开联网自建工具的自动授权已关闭')
         if(!this.#isCurrent(event,decision.revision)||isClosed()||this.state.getArtifact(artifact.id,{owner_scope:scope})?.status!=='approved')
           throw new Error('工具权限或任务在调用期间已失效')
+      }
+      if(binding){
+        assertCurrent()
+        parameters.input={...parameters.input,queue:this.tiebaQueue.read(binding)}
       }
       if(generated)parameters.input=await this.#toolInput(parameters.spec,parameters.input,{publicOrigin:!!originCall,assertCurrent,signal:controller.signal})
       assertCurrent()
@@ -439,9 +477,12 @@ export class NativeWorkflow {
         kind:'report',media_type:'application/json',visibility:'owner',source_ref:artifact.id,
         manifest:{workflow_artifact_id:artifact.id,workflow_event_id:event.id}}):null
       this.state.recordInvocation(event.id,artifact.id,digest(result),saved?.id)
+      const priority=binding?this.tiebaQueue.apply({binding,queue:parameters.input.queue,choice:value.choice,
+        event_id:event.id,signal:controller.signal}):null
       return {...(generated?{tool_name:artifact.body.tool,output:value}:value),artifact_id:artifact.id,tool_version:artifact.body.digest,
+        ...(priority?{tieba_priority:priority}:{}),
         ...(saved?originCall?{saved_privately:true}:{result_asset_id:saved.id}:{}),untrusted_source:true}
-    } finally { originCall?.signal?.removeEventListener('abort',abort);this.#invocations.delete(controller) }
+    } finally { signal?.removeEventListener('abort',abort);this.#invocations.delete(controller) }
   }
 
   async #setWake(args,event) {
@@ -836,8 +877,8 @@ export class NativeWorkflow {
         const contract_digest=workflowToolSpecDigest(spec)
         if (spec.name!==row.operation || contract_digest!==this.state.getDecision(event.id)?.data.contract_digest)
           throw new Error('开发任务与工具契约不一致')
-        metadata={tool_name:spec.name,description:spec.description}
-        await this.mcp.preflight?.({signal})
+        metadata={tool_name:spec.name,description:spec.description,...(claim.tool.input.tieba_priority?{tieba_priority:true}:{})}
+        await this.mcp.preflight?.({signal,startOrbStack:metadata.tieba_priority===true&&this.#manualOwnerSource(event.envelope)})
         if (!stillCurrent()) return finish('failed',{status:'原任务已失效',...metadata})
       }
       const source=await this.host.develop({event,job:claim.tool,signal})
@@ -848,10 +889,12 @@ export class NativeWorkflow {
         throw Object.assign(new Error('工具验证回执与开发任务不一致'),{code:'mcp_artifact_unverified'})
       if (!stillCurrent()) return finish('failed',{status:'原任务已失效',...metadata})
       const scope=event.envelope.owner_scope
+      const mayAutoEnable=spec?this.#automatic(spec):this.options.allowCompare===true
       let artifact=this.state.putArtifact({event_id:event.id,decision_revision:row.decision_revision,key:staged.digest,
         owner_scope:scope,body:{digest:staged.digest,job_id:row.id,tool:spec?.name??toolName,verified:true,fixtures:proof.fixtures,
+          ...(mayAutoEnable&&spec?.access?{auto_public:true}:{}),
+          ...(metadata.tieba_priority?{tieba_priority:true,auto_priority:mayAutoEnable}:{}),
           ...(spec?{contract_digest:proof.spec_digest,description:spec.description,...(spec.access?{access:spec.access}:{})}:{})},expires_at:event.envelope.expires_at})
-      const mayAutoEnable=spec?!spec.access&&this.autoEnableOffline()===true:this.options.allowCompare===true
       if(mayAutoEnable)artifact=this.state.approveArtifact(artifact.id,{owner_scope:scope,digest:artifact.digest})
       return finish('completed',{status:artifact.status==='approved'?'ready':'等待主人授权',artifact_id:artifact.id,...metadata})
     } catch (error) {

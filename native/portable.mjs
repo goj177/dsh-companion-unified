@@ -1,4 +1,5 @@
 /** Native schema3 data bundles only. No legacy reader, plugin code, shell/archive program or network is used. */
+import {assertWindowsPrivate,insideDirectory,privateMode,syncDirectory,windows,windowsLocalPath} from './private-files.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import {createHash,randomUUID} from 'node:crypto'
@@ -30,7 +31,7 @@ function confirmedReceipt(row){
 }
 function fields(value,allowed){if(!isPlainObject(value)||Object.keys(value).some(key=>!allowed.includes(key)))throw failure('原生搬家资料包含未知字段或类型')}
 function physical(file,{directory=false,private_mode=false,missing=false}={}){
-  if(typeof file!=='string'||!path.isAbsolute(file)||path.resolve(file)!==file||file.includes('\0'))throw failure('资料路径必须是规范绝对路径')
+  if(typeof file!=='string'||!path.isAbsolute(file)||windows&&!windowsLocalPath(file)||path.resolve(file)!==file||file.includes('\0'))throw failure('资料路径必须是规范绝对路径')
   let cursor=path.parse(file).root
   for(const part of file.slice(cursor.length).split(path.sep).filter(Boolean)){
     cursor=path.join(cursor,part);const stat=exists(cursor)
@@ -39,19 +40,20 @@ function physical(file,{directory=false,private_mode=false,missing=false}={}){
   }
   const stat=exists(file)
   if(directory?!stat.isDirectory():!stat.isFile()||stat.nlink!==1)throw failure('资料必须是普通私有文件或目录')
-  if(private_mode&&((stat.mode&0o777)!==(directory?0o700:0o600)||process.getuid&&stat.uid!==process.getuid()))throw failure('资料权限须为私有目录0700、文件0600')
+  if(private_mode&&(!privateMode(stat,directory?0o700:0o600)||process.getuid&&stat.uid!==process.getuid()))throw failure('资料权限须为私有目录0700、文件0600')
+  if(private_mode&&(directory||path.basename(path.dirname(file))!=='assets'))assertWindowsPrivate(file)
   return stat
 }
 function mkdir(file){physical(path.dirname(file),{directory:true});if(!exists(file))try{fs.mkdirSync(file,{mode:0o700})}catch(error){if(error.code!=='EEXIST')throw failure()};physical(file,{directory:true,private_mode:true});return file}
 function readFile(file,max=ZIP_LIMITS.max_file_bytes,{private_mode=true}={}){
-  physical(file,{private_mode});const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)
-  try{const before=fs.fstatSync(fd);if(before.size>max)throw failure('资料超过搬家包容量限制');const parts=[];let size=0;for(;;){const chunk=Buffer.alloc(Math.min(65536,max-size+1)),n=fs.readSync(fd,chunk,0,chunk.length,null);if(!n)break;size+=n;if(size>max)throw failure('资料超过搬家包容量限制');parts.push(chunk.subarray(0,n))}const after=fs.fstatSync(fd),named=physical(file,{private_mode});if(!same(before,after)||!same(after,named)||before.size!==after.size||before.mtimeMs!==after.mtimeMs||size!==after.size)throw failure('资料在读取期间变化，请稍后重试');return Buffer.concat(parts)}finally{fs.closeSync(fd)}
+  const original=physical(file,{private_mode}),fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)
+  try{const before=fs.fstatSync(fd);if(!same(original,before))throw failure();if(before.size>max)throw failure('资料超过搬家包容量限制');const parts=[];let size=0;for(;;){const chunk=Buffer.alloc(Math.min(65536,max-size+1)),n=fs.readSync(fd,chunk,0,chunk.length,null);if(!n)break;size+=n;if(size>max)throw failure('资料超过搬家包容量限制');parts.push(chunk.subarray(0,n))}const after=fs.fstatSync(fd),named=physical(file,{private_mode});if(!same(before,after)||!same(after,named)||before.size!==after.size||before.mtimeMs!==after.mtimeMs||size!==after.size)throw failure('资料在读取期间变化，请稍后重试');return Buffer.concat(parts)}finally{fs.closeSync(fd)}
 }
 function writeFile(file,bytes,{replace=false,private_parent=true}={}){
   physical(path.dirname(file),{directory:true,private_mode:private_parent});const old=exists(file);if(old){physical(file,{private_mode:true});if(!replace)throw failure('目标文件已存在，未覆盖')}
   const temporary=path.join(path.dirname(file),'.tmp-'+randomUUID()),fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600)
-  try{fs.fchmodSync(fd,0o600);fs.writeFileSync(fd,bytes);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
-  try{if(replace){if(old&&!same(old,exists(file)))throw failure();fs.renameSync(temporary,file)}else{fs.linkSync(temporary,file);fs.unlinkSync(temporary)}const folder=fs.openSync(path.dirname(file),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{fs.fsyncSync(folder)}finally{fs.closeSync(folder)}}finally{try{fs.unlinkSync(temporary)}catch(error){if(error.code!=='ENOENT')throw failure()}}
+  try{if(!windows)fs.fchmodSync(fd,0o600);fs.writeFileSync(fd,bytes);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+  try{if(replace){if(old&&!same(old,exists(file)))throw failure();fs.renameSync(temporary,file)}else{fs.linkSync(temporary,file);fs.unlinkSync(temporary)}syncDirectory(path.dirname(file))}finally{try{fs.unlinkSync(temporary)}catch(error){if(error.code!=='ENOENT')throw failure()}}
 }
 function listFiles(root){const files=[];const visit=prefix=>{for(const name of fs.readdirSync(path.join(root,prefix)).sort()){const relative=prefix?prefix+'/'+name:name,target=path.join(root,...relative.split('/')),stat=exists(target);if(stat.isSymbolicLink())throw failure('原生资料目录包含链接');if(stat.isDirectory()){physical(target,{directory:true,private_mode:true});visit(relative)}else{physical(target,{private_mode:true});files.push(relative)}}};visit('');return files}
 function strictJson(bytes){const text=bytes.toString('utf8');if(!Buffer.from(text).equals(bytes))throw failure('资料JSON编码无效');try{return JSON.parse(text)}catch{throw failure('资料JSON格式无效')}}
@@ -248,18 +250,18 @@ export class NativePortable{
   }
   async _snapshot({include_credentials=false,output_path}={}){
     this.store._open();if(this.store._depth)throw failure('导出不能在SQL事务内部执行')
-    if(output_path!==undefined){if(typeof output_path!=='string'||!path.isAbsolute(output_path)||path.resolve(output_path)!==output_path||output_path===this.file||output_path.startsWith(this.root+path.sep))throw failure('搬家包必须选择在线根外的规范路径');physical(path.dirname(output_path),{directory:true})}
-    const temp=fs.mkdtempSync(path.join(this._folder('staging'),'export-'));fs.chmodSync(temp,0o700);let snapshot
+    if(output_path!==undefined){if(typeof output_path!=='string'||!path.isAbsolute(output_path)||path.resolve(output_path)!==output_path||windows&&!windowsLocalPath(output_path)||insideDirectory(this.root,output_path))throw failure('搬家包必须选择在线根外的规范路径');physical(path.dirname(output_path),{directory:true});assertWindowsPrivate(path.dirname(output_path))}
+    const temp=fs.mkdtempSync(path.join(this._folder('staging'),'export-'));if(!windows)fs.chmodSync(temp,0o700);let snapshot
     try{
       const vault=include_credentials?this._vault():new Map(),snapshotPath=path.join(temp,DB_ENTRY)
-      await sqliteBackup(this.store.db,snapshotPath,{rate:this.rate});fs.chmodSync(snapshotPath,0o600);validateDatabase(snapshotPath)
+      await sqliteBackup(this.store.db,snapshotPath,{rate:this.rate});if(!windows)fs.chmodSync(snapshotPath,0o600);validateDatabase(snapshotPath)
       snapshot=new NativeStore({file:snapshotPath});snapshot.db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');snapshot.close();snapshot=null
       const info=validateDatabase(snapshotPath),files=new Map([[DB_ENTRY,readFile(snapshotPath)]])
       for(const row of info.assets){const asset=this.assets.read(row.id);if(asset.sha256!==row.sha256||asset.byte_size!==row.byte_size||asset.relative_path!==row.relative_path)throw failure('素材在快照期间变化');files.set(row.relative_path,asset.bytes)}
       if(include_credentials){const after=this._vault();if(encode([...vault].map(([name,value])=>[name,sha(value)]))!==encode([...after].map(([name,value])=>[name,sha(value)])))throw failure('登录态在导出期间变化，请重试');for(const entry of vault)files.set(...entry)}
       const entries=[...files].map(([name,bytes])=>({path:name,sha256:sha(bytes),byte_size:bytes.length,role:entryRole(name)})),counts=countsOf(info,entries),manifest={schema_id:FORMAT,schema_version:VERSION,native_format:NATIVE_FORMAT,native_schema_version:NATIVE_SCHEMA_VERSION,exported_at:this._now(),include_credentials,database_entry:DB_ENTRY,schema_fingerprint:sha(NATIVE_DDL.replace(/\s+/g,' ').trim()),entries,counts,tables:info.counts,resources:info.resources}
       files.set(MANIFEST,Buffer.from(encode(manifest)+'\n'))
-      const output=output_path??path.join(this._folder('exports'),'companion-'+this._now()+'-'+randomUUID()+'.zip');physical(path.dirname(output),{directory:true,private_mode:output_path===undefined});if(output===this.file||output.startsWith(this.root+path.sep))throw failure('搬家包必须放在在线根目录之外')
+      const output=output_path??path.join(this._folder('exports'),'companion-'+this._now()+'-'+randomUUID()+'.zip');physical(path.dirname(output),{directory:true,private_mode:output_path===undefined});if(insideDirectory(this.root,output))throw failure('搬家包必须放在在线根目录之外')
       writeFile(output,makeNativeZip(files),{private_parent:output_path===undefined});return {bundle_path:output,counts,include_credentials,resources_need_binding:info.resources.bindings.length}
     }finally{snapshot?.close();fs.rmSync(temp,{recursive:true,force:true})}
   }
@@ -322,7 +324,7 @@ export class NativePortable{
       const directory=path.join(this._folder('restores'),marker.restore_id),manifestPath=path.join(directory,'prepared-manifest.json'),bytes=readFile(manifestPath,4*1024*1024);if(sha(bytes)!==marker.prepared_manifest_sha256)throw failure('隔离恢复声明被改变，未替换')
       let manifest=strictJson(bytes);const stage=path.join(directory,'native-root'),rollback=path.join(this._folder('rollback'),marker.restore_id)
       const update=()=>writeFile(pending,Buffer.from(encode(marker)+'\n'),{replace:true})
-      const complete=(interrupted=false)=>{fs.unlinkSync(pending);let cleanup_durable=true;const fd=fs.openSync(this.control,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{fs.fsyncSync(fd)}catch{cleanup_durable=false}finally{fs.closeSync(fd)};return {applied:true,pending:false,restore_id:marker.restore_id,backup_path:path.join(this.control,'backups',marker.backup_bundle),rollback_root:rollback,counts:manifest.counts,recovery:marker.recovery,requires_reopen:true,recovered_interrupted_switch:interrupted,cleanup_durable,cross_process_checked:!!this.assertQuiescent}}
+      const complete=(interrupted=false)=>{fs.unlinkSync(pending);let cleanup_durable=false;try{cleanup_durable=syncDirectory(this.control)}catch{};return {applied:true,pending:false,restore_id:marker.restore_id,backup_path:path.join(this.control,'backups',marker.backup_bundle),rollback_root:rollback,counts:manifest.counts,recovery:marker.recovery,requires_reopen:true,recovered_interrupted_switch:interrupted,cleanup_durable,cross_process_checked:!!this.assertQuiescent}}
       // A crash after either directory rename is identified by the private marker and verified bytes.
       if(exists(rollback)&&!exists(stage)&&exists(this.root)){if(marker.phase==='prepared')throw failure('恢复目录状态不一致，未猜测覆盖');this._verifyAppliedRoot(marker);await stopped();return complete(true)}
       if(exists(rollback)&&exists(stage)&&!exists(this.root)){if(marker.phase==='prepared')throw failure('恢复目录状态不一致，未猜测覆盖');this._verifyRoot(stage,manifest);if(marker.before_database_sha256&&sha(readFile(path.join(rollback,this.dbName)))!==marker.before_database_sha256)throw failure('恢复前原件校验失败，未继续切换');await stopped();fs.renameSync(stage,this.root);this._verifyRoot(this.root,manifest);return complete(true)}

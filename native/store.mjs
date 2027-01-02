@@ -1,3 +1,4 @@
+import {assertWindowsPrivate,windows,windowsLocalPath} from './private-files.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -172,7 +173,7 @@ const COLUMN_PROBES = Object.freeze({
 
 function exists(file) { try { return fs.lstatSync(file) } catch (error) { if (error.code === 'ENOENT') return null; throw error } }
 function safeFile(file, { createParent = false, writable = false } = {}) {
-  if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0') || file !== path.resolve(file)) throw new Error('NativeStore文件必须是规范本地绝对路径')
+  if (typeof file !== 'string' || !path.isAbsolute(file) || windows && !windowsLocalPath(file) || file.includes('\0') || file !== path.resolve(file)) throw new Error('NativeStore文件必须是规范本地绝对路径')
   const parent = path.dirname(file), parsed = path.parse(file), components = parent.slice(parsed.root.length).split(path.sep).filter(Boolean)
   let cursor = parsed.root
   for (const component of components) {
@@ -376,16 +377,18 @@ export class NativeStore {
     const { file, create = false, readOnly = false, now = Date.now, busyTimeoutMs = 5000 } = options
     if (typeof create !== 'boolean' || typeof readOnly !== 'boolean' || typeof now !== 'function'
       || !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 60000 || create && readOnly) throw new Error('NativeStore打开选项无效')
-    if (typeof file !== 'string' || !path.isAbsolute(file) || file.includes('\0') || file !== path.resolve(file)) throw new Error('NativeStore文件必须是规范本地绝对路径')
+    if (typeof file !== 'string' || !path.isAbsolute(file) || windows && !windowsLocalPath(file) || file.includes('\0') || file !== path.resolve(file)) throw new Error('NativeStore文件必须是规范本地绝对路径')
     const initial = exists(file)
     if (!initial && !create) throw new Error('NativeStore文件不存在；新建须显式create:true')
     safeFile(file, { createParent: create && !initial, writable: !readOnly })
+    if (windows) assertWindowsPrivate(path.dirname(file), ...['','-wal','-shm','-journal'].map(suffix => file + suffix).filter(name => exists(name)))
     this.file = file; this.readOnly = readOnly; this.now = now; this.schemaVersion = NATIVE_SCHEMA_VERSION
     this.closed = false; this._depth = 0; this._savepoint = 0; this.created = false
     let madeFile = false, opened
     try {
       if (!initial) {
         const fd = fs.openSync(file, 'wx', 0o600); fs.closeSync(fd); madeFile = true; this.created = true
+        assertWindowsPrivate(file)
         opened = new DatabaseSync(file)
         this.db = opened
         opened.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON; PRAGMA journal_mode=WAL;`)
@@ -402,7 +405,7 @@ export class NativeStore {
         try { validateNative(probe) } finally { probe.close() }
         const next = safeFile(file, { writable: !readOnly })
         if (next.dev !== initial.dev || next.ino !== initial.ino) throw new Error('NativeStore文件在校验期间已变更')
-        if (readOnly && ((next.mode & 0o777) !== 0o600 || (fs.statSync(path.dirname(file)).mode & 0o777) !== 0o700)) throw new Error('只读NativeStore要求既有文件0600及私有父目录0700，未修改权限')
+        if (readOnly && !windows && ((next.mode & 0o777) !== 0o600 || (fs.statSync(path.dirname(file)).mode & 0o777) !== 0o700)) throw new Error('只读NativeStore要求既有文件0600及私有父目录0700，未修改权限')
         opened = new DatabaseSync(file, { readOnly })
         this.db = opened
         opened.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;`)
@@ -410,7 +413,7 @@ export class NativeStore {
         else opened.exec('PRAGMA journal_mode=WAL;')
       }
       validateNative(opened)
-      if (!readOnly) { fs.chmodSync(path.dirname(file), 0o700); fs.chmodSync(file, 0o600) }
+      if (!readOnly && !windows) { fs.chmodSync(path.dirname(file), 0o700); fs.chmodSync(file, 0o600) }
     } catch (error) {
       try { opened?.close() } catch {}
       this.closed = true

@@ -132,6 +132,10 @@ export class NativeTiebaReplies{
     const notification_relation=self_uid&&row.is_sub_reply&&parent_author_uid===self_uid?'own_parent':self_uid&&!row.is_sub_reply&&topic_author_uid===self_uid?'own_topic':'none'
     const addressed=!!self_uid&&(reply_to_uid?reply_to_uid===self_uid:selfMention),thirdParty=!addressed&&!selfMention&&(!!reply_to_uid||mentions.length>0||(!row.is_sub_reply&&!!topic_author_uid&&topic_author_uid!==self_uid))
     const source_context={...publicSourceContext({platform:'tieba',source_kind:row.is_sub_reply?'comment_reply':'topic_comment',self_uid,topic_author_uid,author_uid:row.actor.uid,parent_author_uid,reply_to_uid,mentioned_uids:mentions,text}),addressed_to_self:addressed,address_kind:addressed?'account_self':thirdParty?'third_party':'unknown',recipient_verification,notification_relation}
+    // The comment feed can arrive before the at-me notification. Preserve
+    // explicit @ parts even when the reply has a separate quoted recipient.
+    if(selfMention&&current.content_parts?.some(part=>part.kind==='mention'&&part.uid===self_uid&&
+      current.text.slice(part.start,part.end).trimStart().startsWith('@')))source_context.explicit_self_mention=true
     const mention_labels=tiebaMentionLabels(current,source_context.mentioned_uids,self_uid)
     const topicRecord=contextRecord(topic,1200,false,true)
     const topicVerified=topicRecord&&topicRecord.source_id!==row.reply_id&&

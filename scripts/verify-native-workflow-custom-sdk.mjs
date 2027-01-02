@@ -38,6 +38,24 @@ const fixtures=[{
   exampleInput:{label:'  INVOCATION_ONLY_LABEL_8409    test  '},
   expected:{normalized:'INVOCATION_ONLY_LABEL_8409 test '+privateNotes},privateInputMarker:'INVOCATION_ONLY_LABEL_8409',
   compute:({label,notes})=>({normalized:(label+' '+notes).trim().replace(/\s+/g,' ')}),
+},{
+  spec:{name:'extract_public_title',description:'从公开网页的文本中读取页面标题。',
+    inputSchema:objectSchema({page:string}),outputSchema:objectSchema({title:string}),
+    fixtures:[{input:{page:'<title>First</title>'},expected:{title:'First'}},
+      {input:{page:'<title>Second</title>'},expected:{title:'Second'}}],
+    access:{reads:[{kind:'public_https',id:'https://example.com/',input_field:'page'}]}},
+  exampleInput:{},expected:{title:'Example Domain'},privateInputMarker:'https://example.com/',
+  automatic:true,compute:({page})=>({title:page.match(/<title>([^<]*)/i)?.[1]??''}),
+},{
+  spec:{name:'select_repeated_word',description:'从 queue JSON 数组中找出 preview 恰好包含两次 word 的唯一条目，返回 choice，否则为零。',
+    inputSchema:objectSchema({queue:string,word:string}),outputSchema:objectSchema({choice:integer}),
+    fixtures:[{input:{queue:'[{"choice":1,"preview":"aa"}]',word:'a'},expected:{choice:1}},
+      {input:{queue:'[{"choice":1,"preview":"b"}]',word:'a'},expected:{choice:0}}]},
+  priority:true,automatic:true,exampleInput:{word:'合成关键词'},privateInputMarker:'QUEUE_FIXTURE_BODY',
+  expected:{choice:2},compute:({queue,word})=>{
+    const matches=JSON.parse(queue).filter(row=>row.preview?.split(word).length===3)
+    return {choice:matches.length===1?matches[0].choice:0}
+  },
 }]
 
 function syntheticMcpSource({spec,compute}){
@@ -155,11 +173,23 @@ export function apply(ctx){
       await core.start()
       await Promise.allSettled([...core.running])
       const {workflow:flow,session_controller:sessions,activity}=core.services
+      core._configureWorkflowControl({expected_revision:0,key:'public_tools',enabled:true})
+      const live=process.env.NATIVE_WORKFLOW_WEB_SAMPLE==='1'
+      const originalReader=flow.readPublicResource
+      flow.readPublicResource=async input=>{
+        assert.equal(input.kind,'public_https')
+        assert.equal(input.id,'https://example.com/')
+        evidence.publicReads=(evidence.publicReads??0)+1
+        evidence.realPublicSample=live
+        return live?originalReader(input):'<title>Example Domain</title>'
+      }
       const registered=core.services.assets.put({kind:'file',media_type:'text/plain',bytes:Buffer.from(privateNotes),visibility:'owner'})
       assert.equal(registered.id,inputAsset)
       assert.equal(core._ownerEntity(),ownerScope)
       const tieba=store.getDocument('tieba')
-      store.putDocument({id:tieba.id,type:tieba.type,expected_revision:tieba.revision,value:{...tieba.value,enabled:true}})
+      store.putDocument({id:tieba.id,type:tieba.type,expected_revision:tieba.revision,value:{...tieba.value,enabled:true,
+        tieba:{...tieba.value.tieba,permissions:{...tieba.value.tieba.permissions,reply:true}}}})
+      store.upsertPlatformIdentity({namespace:'tieba',platform_uid:'100',entity_id:tieba.value.account_entity_id,role:'account',display_name:'合成账号'})
       const backlog=Array.from({length:5},(_,index)=>activity.enqueueIncoming({
         platform:'tieba',kind:'incoming',trigger:'incoming',idempotency_key:'synthetic-tieba-backlog-'+index,
         target:{thread_id:String(123+index)},body:'隔离测试来信',human:true,
@@ -186,7 +216,19 @@ export function apply(ctx){
       }
       for(const [index,proposal] of fixtures.entries()){
         proposedTools.push(proposal)
-        await send('为这次合成请求开发独立计算工具。',call('build',{
+        let candidates
+        if(proposal.priority){
+          core._configureWorkflowControl({expected_revision:1,key:'offline_tools',enabled:true})
+          candidates=['合成关键词','合成关键词，合成关键词'].map((text,i)=>{
+            const {action}=core.services.social.outbox.prepare({platform:'tieba',kind:'tieba.reply',
+              target:{bar:'合成吧',thread_id:String(400+i)},body:'QUEUE_FIXTURE_BODY '+text,approval:'authorized',idempotency_key:'selector-'+i})
+            const {task}=activity.enqueuePublication({platform:'tieba',action_id:action.id})
+            activity.activatePublication(task.id,{expected_digest:task.request_digest})
+            return action.id
+          })
+          await send('请自己写工具，优先发唯一提到两次合成关键词的贴吧回帖',call('build',{
+            tool_spec:proposal.spec,input:proposal.exampleInput,reason:'筛选唯一两次命中的回复',catalog_module:'tieba',tieba_priority:candidates}))
+        }else await send('为这次合成请求开发独立计算工具。',call('build',{
           tool_spec:proposal.spec,input:proposal.exampleInput,reason:'验证固定帖文比较器以外的安全工具'}))
         const [job]=flow.state.listReadyTools({limit:1})
         assert.ok(job,'the official local tool call created a durable authoring job')
@@ -216,10 +258,10 @@ export function apply(ctx){
         const artifacts=flow.state.listArtifacts({owner_scope:ownerScope}).filter(item=>item.event_id===job.event_id)
         assert.equal(artifacts.length,1,'one custom tool artifact was registered')
         const [artifact]=artifacts
-        assert.equal(artifact.status,'pending')
+        assert.equal(artifact.status,proposal.automatic?'approved':'pending')
         assert.equal(artifact.body.verified,true)
         assert.equal(artifact.body.tool,proposal.spec.name)
-        if(proposal.spec.access){
+        if(proposal.spec.access?.save_result){
           assert.deepEqual(artifact.body.access,proposal.spec.access)
           const beforeApproval=await send('查看工具待授权的访问范围。',call('status'))
           assert.ok(beforeApproval.artifacts.find(item=>item.id===artifact.id).requested_permissions.some(label=>label.includes(inputAsset)))
@@ -231,11 +273,20 @@ export function apply(ctx){
         const proof=JSON.parse(fs.readFileSync(path.join(proofDir,proofFile),'utf8'))
         assert.deepEqual(proof,{digest:artifact.body.digest,image:sandbox.image,tool:proposal.spec.name,
           fixtureVersion:3,fixtures:proposal.spec.fixtures.length+1,spec_digest:artifact.body.contract_digest})
-        await flow.pulse()
-        assert.equal(recovered.length,index,'an unapproved custom tool cannot wake the original task')
-        await send('允许启用工具 '+artifact.id,call('approve',{artifact_id:artifact.id}))
-        assert.equal(flow.state.getArtifact(artifact.id,{owner_scope:ownerScope}).status,'approved')
-        assert.equal(recovered.length,index,'approval does not itself invoke code')
+        if(proposal.priority){
+          assert.equal(artifact.body.auto_priority,true)
+          assert.ok(activity.queuedTiebaPosts().every(item=>!item.priority))
+          assert.ok(!JSON.stringify(job.input).includes(proposal.privateInputMarker))
+        }else if(proposal.automatic){
+          assert.equal(artifact.body.auto_public,true)
+          assert.equal(evidence.publicReads??0,0)
+        }else{
+          await flow.pulse()
+          assert.equal(recovered.length,index,'an unapproved custom tool cannot wake the original task')
+          await send('允许启用工具 '+artifact.id,call('approve',{artifact_id:artifact.id}))
+          assert.equal(flow.state.getArtifact(artifact.id,{owner_scope:ownerScope}).status,'approved')
+          assert.equal(recovered.length,index,'approval does not itself invoke code')
+        }
 
         if(index===0){
           await ctx.sessions.flush(agent.session)
@@ -257,7 +308,14 @@ export function apply(ctx){
         assert.deepEqual(value.output,proposal.expected,
           'actual Docker invocation must use the saved input, not a verification fixture')
         assert.equal(value.artifact_id,artifact.id)
-        if(proposal.spec.access){
+        if(proposal.priority){
+          assert.equal(value.tieba_priority.action_id,candidates[1])
+          assert.equal(value.tieba_priority.published,false)
+          assert.equal(value.tieba_priority.status,'queued')
+          assert.deepEqual(activity.queuedTiebaPosts().map(item=>[item.action_id,item.priority]),[[candidates[1],true],[candidates[0],false]])
+          evidence.priorityVerified=true
+        }
+        if(proposal.spec.access?.save_result){
           assert.match(value.result_asset_id,/^asset:[a-f0-9]{64}$/)
           const saved=await send('查看这个工具保存的私有结果。',call('read_result',{artifact_id:artifact.id}))
           assert.deepEqual(saved.output,proposal.expected)
@@ -272,11 +330,11 @@ export function apply(ctx){
         assert.equal(await flow.host.checkContinuation(original,continuation),true)
         await flow.pulse()
         assert.equal(recovered.length,index+1,'the original task does not resume twice')
-        evidence.tools.push({name:proposal.spec.name,verifiedFixtures:proof.fixtures,explicitApproval:true,originalReceipt:true,expectedResult:true})
+        evidence.tools.push({name:proposal.spec.name,verifiedFixtures:proof.fixtures,explicitApproval:!proposal.automatic,originalReceipt:true,expectedResult:true})
       }
       assert.deepEqual(proposedTools,[])
       assert.deepEqual(backlog.map(task=>activity.get(task.id)),backlog)
-      assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM actions').get().count,backlog.length)
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM actions').get().count,backlog.length+4)
       evidence.retainedQueuedTiebaTasks=backlog.length
       assert.equal(evidence.networkCalls,0)
       assert.equal(evidence.tools.length,fixtures.length)
@@ -304,7 +362,7 @@ if(!fixture){
   const log=fs.openSync(path.join(root,'host.log'),'w',0o600)
   const child=spawn(cli,['--profile','web','--host','127.0.0.1','--port','0','--no-open'],{cwd:work,
     env:{PATH:process.env.PATH,LANG:'zh_CN.UTF-8',TMPDIR:root,HOME:osHome,DSH_HOME:home,
-      NATIVE_WORKFLOW_CUSTOM_SDK_ROOT:root,NATIVE_WORKFLOW_SDK_MODULES:modules,
+      NATIVE_WORKFLOW_WEB_SAMPLE:process.env.NATIVE_WORKFLOW_WEB_SAMPLE??'0',NATIVE_WORKFLOW_CUSTOM_SDK_ROOT:root,NATIVE_WORKFLOW_SDK_MODULES:modules,
       NATIVE_WORKFLOW_SDK_DOCKER:sandbox.docker,NATIVE_WORKFLOW_SDK_IMAGE:sandbox.image,NATIVE_WORKFLOW_SDK_SOCKET:sandbox.socket},stdio:['ignore',log,log]})
   const timeout=setTimeout(()=>child.kill('SIGTERM'),90_000),file=path.join(root,'evidence.json')
   const poll=setInterval(()=>{try{if(JSON.parse(fs.readFileSync(file,'utf8')).done)child.kill('SIGINT')}catch{}},50)
@@ -312,14 +370,18 @@ if(!fixture){
     await new Promise((resolve,reject)=>{child.once('close',resolve);child.once('error',reject)})
     const result=JSON.parse(fs.readFileSync(file,'utf8'))
     assert.equal(result.error,undefined,result.error)
-    assert.equal(result.developmentTurns,3)
+    assert.equal(result.developmentTurns,5)
     assert.equal(result.exhaustedDevelopmentTurns,1)
     assert.deepEqual(result.developmentRequests,[
       {name:fixtures[0].spec.name,attempt:1,maxTokens:12_288},
       {name:fixtures[0].spec.name,attempt:2,maxTokens:16_384},
       {name:fixtures[1].spec.name,attempt:1,maxTokens:12_288},
+      {name:fixtures[2].spec.name,attempt:1,maxTokens:12_288},
+      {name:fixtures[3].spec.name,attempt:1,maxTokens:12_288},
     ])
-    assert.equal(result.recoveredTurns,2)
+    assert.equal(result.recoveredTurns,4)
+    assert.equal(result.priorityVerified,true)
+    assert.equal(result.publicReads,1)
     assert.equal(result.reopenedDetachedSession,true)
     assert.equal(result.progressDuringUnrelatedActivity,true)
     assert.equal(result.approvedPrivateResourceAndResult,true)

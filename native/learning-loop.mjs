@@ -71,9 +71,19 @@ const ownerSurface=c=>c.owner_authorized&&c.visibility!=='public'&&!(c.platform=
 const platformFits=(v,c)=>!v.content?.applies_to?.includes('仅限来源平台')||v.platform===c.platform||ownerSurface(c)
 const readable=(v,c)=>v.visibility==='public'||ownerSurface(c)||v.visibility==='conversation'&&v.platform===c.platform&&v.conversation_id===c.conversation_id
 const personalDetail=/(?:https?:\/\/|@|(?:\d[\s-]*){6}|手机(?:号|号码)|电话|邮箱|住址|详细地址|身份证|密码|密钥|私下说的|只在私聊|仅限私聊|(?:我|他|她|对方|主人).{0,6}(?:真名|本名|住在|诊断|病历|号码))/iu
-function sharedQQExpression(value){
+const privateTeaching=/(?:只(?:能|许|限|在)|仅(?:限|在|能)).{0,12}(?:私聊|本群|这里|咱俩|我们|本会话|当前会话|私下|这个群)|(?:不要|不准|别|不许|不能|禁止|不可以|不方便|不适合).{0,12}(?:公开|外传|告诉别人|说出去|发出去|在外面|到别处|别人知道|其他平台|其它平台|贴吧|b站|群里)|保密|不外传|不要分享|私下说的/iu
+function sharedQQExpression(value,store){
   if(value.visibility!=='conversation'||value.source_kind!=='owner_teaching'||value.platform!=='qq'||!/^private:[1-9]\d*$/.test(value.conversation_id))return null
-  const {label,meaning,source_quotes}=value.content
+  const {label,meaning,source_quotes,applies_to,avoid_in}=value.content
+  // A selected quote may omit a restriction later in the original teaching.
+  // Read that restriction locally. Never return the source or its examples.
+  if(privateTeaching.test([label,meaning,...applies_to].join(' '))||avoid_in.some(s=>/公开|其他平台|跨平台|群聊|贴吧|b站/iu.test(s)))return null
+  const sources=store.db.prepare(`SELECT text FROM evidence WHERE id=? AND platform='qq' AND conversation_id=?
+    AND visibility='conversation' AND direction='in' AND source_type='user'`)
+  for(const id of value.evidence_ids){
+    const source=sources.get(id,value.conversation_id)
+    if(!source?.text||privateTeaching.test(normal(source.text)))return null
+  }
   if(personalDetail.test(label)||forbidden.test(label)||redactText(label)!==label)return null
   const literal=meaning.length>=12&&source_quotes.some(({quote})=>normal(quote).includes(normal(meaning)))
   return {label,...(!literal&&!personalDetail.test(meaning)&&!forbidden.test(meaning)&&redactText(meaning)===meaning?{meaning}:{})}
@@ -223,7 +233,7 @@ export class NativeLearningLoop{
     const bars=excludedLearningBars(this.store)
     for(const row of this._rows()){
       const v=row.value;if(!['trial','active'].includes(v.status)||blocked.has(row.id)||!platformFits(v,c))continue
-      const canRead=readable(v,c),shared=canRead?null:sharedQQExpression(v)
+      const canRead=readable(v,c),shared=canRead?null:sharedQQExpression(v,this.store)
       if(!canRead&&!shared)continue
       const score=this._match(v,query,scene,input.serious===true||c.serious===true);if(!score||learningEvidenceExcluded(this.store,v.evidence_ids,bars))continue
       if(v.kind==='meme'){
@@ -256,7 +266,7 @@ export class NativeLearningLoop{
     fields(input,['token','key']);const c=contextOf(trusted);if(this.store.readOnly||!this._config().enabled)return{recorded:false,status:'disabled'};keyText(input.key,1024);keyText(input.token,4096)
     let payload;try{payload=JSON.parse(Buffer.from(input.token,'base64url').toString())}catch{throw new Error('学习提示凭证无效')}
     if(!isPlainObject(payload)||payload.context_hash!==c.context_hash||payload.session_hash!==c.session_hash||payload.platform!==c.platform||!Number.isSafeInteger(payload.at)||payload.at>this._now()||this._now()-payload.at>10*MINUTE)throw new Error('学习提示不属于本轮实际上下文')
-    return this.store.transaction(()=>{const card=this._get(payload.card_id);if(card.value.revision!==payload.card_revision||!['trial','active'].includes(card.value.status)||!(readable(card.value,c)||sharedQQExpression(card.value)))return{recorded:false,status:'stale'};const eventKey='offer:'+hash(input.key);if(this.store.db.prepare('SELECT id FROM journal_events WHERE event_key=?').get('learning-loop:offered:'+hash(eventKey)))return{recorded:true,duplicate:true,status:'duplicate'}
+    return this.store.transaction(()=>{const card=this._get(payload.card_id);if(card.value.revision!==payload.card_revision||!['trial','active'].includes(card.value.status)||!(readable(card.value,c)||sharedQQExpression(card.value,this.store)))return{recorded:false,status:'stale'};const eventKey='offer:'+hash(input.key);if(this.store.db.prepare('SELECT id FROM journal_events WHERE event_key=?').get('learning-loop:offered:'+hash(eventKey)))return{recorded:true,duplicate:true,status:'duplicate'}
       const state=this._state(),offer={id:'learning-offer-'+hash(eventKey).slice(0,40),...payload,task_id:typeof c.task_id==='string'?c.task_id.slice(0,240):'',source_scope:typeof c.source_scope==='string'?c.source_scope.slice(0,512):''};state.value.offers.push(offer);this._save(state);const v=clone(card.value);v.last_offered_at=this._now();this.store.putDocument({id:card.id,type:card.type,expected_revision:card.revision,value:v});this._event(eventKey,c,'offered',{offer_id:offer.id,card_id:card.id,card_revision:v.revision,context_hash:c.context_hash});return{recorded:true,id:offer.id,status:'offered'}
     })
   }
@@ -296,7 +306,7 @@ export class NativeLearningLoop{
       for(const offer of offers.reverse()){
         const card=this.store.getDocument(offer.card_id);if(card?.type!=='learning_item')continue
         const v=clone(card.value);if(items.some(x=>x.card_id===card.id)||!['trial','active'].includes(v.status)||v.revision!==offer.card_revision||learningEvidenceExcluded(this.store,v.evidence_ids,bars))continue
-        const canRead=readable(v,c),shared=canRead?null:sharedQQExpression(v)
+        const canRead=readable(v,c),shared=canRead?null:sharedQQExpression(v,this.store)
         if(!canRead&&!shared)continue
         if(!shared&&v.visibility!=='public'&&offer.context_hash!==c.context_hash)continue
         if(v.kind==='meme'&&(c.serious===true||serious(query)||serious(plain)))continue

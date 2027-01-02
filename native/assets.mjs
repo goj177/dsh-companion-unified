@@ -1,4 +1,5 @@
 /** Native content-addressed bytes. This is a host capability, never a model-facing file/URL reader. */
+import {assertWindowsPrivate,privateMode,syncDirectory,windows,windowsLocalPath} from './private-files.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash,randomUUID } from 'node:crypto'
@@ -13,7 +14,7 @@ const exists=file=>{try{return fs.lstatSync(file)}catch(error){if(error.code==='
 const sameFile=(a,b)=>a.dev===b.dev&&a.ino===b.ino
 const uid=()=>process.getuid?.()
 const owned=stat=>uid()===undefined||stat.uid===uid()
-const privateFile=stat=>stat?.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1&&owned(stat)&&(stat.mode&0o777)===0o600
+const privateFile=stat=>stat?.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1&&owned(stat)&&privateMode(stat,0o600)
 const stable=(a,b)=>sameFile(a,b)&&a.size===b.size&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs
 const generic=()=>new Error('原生资源路径、权限或字节完整性校验失败')
 const baseName=name=>typeof name==='string'&&/^[a-zA-Z0-9_.-]{1,180}$/.test(name)&&name!=='.'&&name!=='..'
@@ -29,23 +30,27 @@ export function nativeResourceFiles(store,root){
     let current=path.parse(authority).root
     for(const segment of authority.slice(current.length).split(path.sep).filter(Boolean)){current=path.join(current,segment);const stat=exists(current);if(!stat?.isDirectory()||stat.isSymbolicLink())throw generic()}
     const stat=exists(authority),db=exists(file)
-    if(!stat||!initial||!sameFile(stat,initial)||!owned(stat)||(stat.mode&0o777)!==0o700||!privateFile(db)||!sameFile(db,initialDb))throw generic()
+    if(!stat||!initial||!sameFile(stat,initial)||!owned(stat)||!privateMode(stat,0o700)||!privateFile(db)||!sameFile(db,initialDb))throw generic()
     return authority
   }
   const directory=(name,create=false)=>{
     check();if(!['assets','.secrets'].includes(name))throw generic();const result=path.join(authority,name);let stat=exists(result)
     if(!stat&&create){store._write();try{fs.mkdirSync(result,{mode:0o700})}catch(error){if(error.code!=='EEXIST')throw generic()};stat=exists(result)}
     if(!stat)return null
-    if(!stat.isDirectory()||stat.isSymbolicLink()||!owned(stat)||(stat.mode&0o777)!==0o700)throw generic()
+    if(!stat.isDirectory()||stat.isSymbolicLink()||!owned(stat)||!privateMode(stat,0o700))throw generic()
+    assertWindowsPrivate(result)
     return result
   }
   const location=(dir,name,create=false)=>{if(!baseName(name))throw generic();const folder=directory(dir,create);return folder?path.join(folder,name):null}
   const read=(dir,name,max)=>{
     const filePath=location(dir,name);if(!filePath||!exists(filePath))return null
-    if(!privateFile(exists(filePath)))throw generic();let descriptor
+    const original=exists(filePath)
+    if(!privateFile(original))throw generic()
+    if(dir==='.secrets')assertWindowsPrivate(filePath)
+    let descriptor
     try{
       descriptor=fs.openSync(filePath,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW)
-      const before=fs.fstatSync(descriptor);if(!privateFile(before)||before.size>max)throw generic()
+      const before=fs.fstatSync(descriptor);if(!privateFile(before)||!sameFile(original,before)||before.size>max)throw generic()
       const chunks=[];let size=0
       for(;;){const chunk=Buffer.alloc(Math.min(65536,max-size+1)),n=fs.readSync(descriptor,chunk,0,chunk.length,null);if(!n)break;size+=n;if(size>max)throw generic();chunks.push(chunk.subarray(0,n))}
       const after=fs.fstatSync(descriptor),named=exists(filePath);check()
@@ -53,7 +58,6 @@ export function nativeResourceFiles(store,root){
       return {bytes:Buffer.concat(chunks),stat:after}
     }catch{throw generic()}finally{if(descriptor!==undefined)fs.closeSync(descriptor)}
   }
-  const syncDirectory=folder=>{const fd=fs.openSync(folder,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{fs.fsyncSync(fd)}finally{fs.closeSync(fd)}}
   const write=(dir,name,bytes,{replace=false,expected_digest}={})=>{
     const target=location(dir,name,true),folder=path.dirname(target),temporary=path.join(folder,'.tmp-'+randomUUID());let descriptor,published=false,createdStat
     const old=exists(target)
@@ -61,7 +65,8 @@ export function nativeResourceFiles(store,root){
     if(replace&&expected_digest!==undefined){const current=read(dir,name,2*1024*1024);if(!current||hash(current.bytes)!==expected_digest)throw generic()}
     try{
       descriptor=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600)
-      fs.fchmodSync(descriptor,0o600);fs.writeFileSync(descriptor,bytes);fs.fsyncSync(descriptor);createdStat=fs.fstatSync(descriptor);fs.closeSync(descriptor);descriptor=undefined
+      if(!windows)fs.fchmodSync(descriptor,0o600)
+      fs.writeFileSync(descriptor,bytes);fs.fsyncSync(descriptor);createdStat=fs.fstatSync(descriptor);fs.closeSync(descriptor);descriptor=undefined
       location(dir,name)
       if(replace){if(old&&!sameFile(old,exists(target)))throw generic();fs.renameSync(temporary,target)}
       else{fs.linkSync(temporary,target);fs.unlinkSync(temporary)}
@@ -141,14 +146,14 @@ function assertTiebaVideoAuthority(authority){
 /** Host-only import of one owner-selected regular file, never a URL or path returned by a tool. */
 export async function readLocalTiebaVideo(file){
   if(typeof file!=='string'||!file.isWellFormed()||file.length>4096||/[\0\r\n]/u.test(file)||
-    !path.isAbsolute(file)||path.normalize(file)!==file||!/[.]mp4$/iu.test(file))throw new Error('请使用主人明确给出的本地 MP4 绝对路径')
+    !path.isAbsolute(file)||windows&&!windowsLocalPath(file)||path.normalize(file)!==file||!/[.]mp4$/iu.test(file))throw new Error('请使用主人明确给出的本地 MP4 绝对路径')
   return readSelectedLocalFile(file,LIMITS.video,'视频文件不可读取、包含链接、正在变动或超过 100 MiB')
 }
 
 export const TIEBA_REPLY_IMAGE_MAX_BYTES=2*1024*1024
 export async function readLocalTiebaReplyImage(file){
   if(typeof file!=='string'||!file.isWellFormed()||file.length>4096||/[\0\r\n]/u.test(file)||
-    !path.isAbsolute(file)||path.normalize(file)!==file)throw new Error('请使用主人明确给出的本地图像绝对路径')
+    !path.isAbsolute(file)||windows&&!windowsLocalPath(file)||path.normalize(file)!==file)throw new Error('请使用主人明确给出的本地图像绝对路径')
   const extension=/\.(jpe?g|png|gif|webp)$/iu.exec(file)?.[1].toLowerCase()
   if(!extension)throw new Error('请选择 JPG、PNG、GIF 或 WebP 图像')
   const bytes=await readSelectedLocalFile(file,TIEBA_REPLY_IMAGE_MAX_BYTES,'图片不可读取、包含链接、正在变动或超过 2 MiB')

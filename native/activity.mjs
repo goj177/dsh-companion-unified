@@ -10,7 +10,7 @@ import {isCompletedShareIntent} from './sharing.mjs'
 import {effectiveActivityPolicy,restoreExpiredBudgetOverrides} from './budget-override.mjs'
 import {nativeTaskClues,INCOMING_BATCH_CLUE_CHARS} from './task-prompt.mjs'
 import {tiebaBarRepliesIgnored,tiebaThreadReplyPaused,tiebaLocalIgnoreUntil,tiebaReplyPaused} from './tieba-target.mjs'
-import {qqProactiveTargets} from './protocol/chat.js'
+import {groupAllowed,qqProactiveTargets} from './protocol/chat.js'
 import {isMoneyBudgetProvider} from './money-budget.mjs'
 import {nativePlatformDocument} from './channel-modules.mjs'
 import {isNativeTiebaAvatarBatchCandidate,TIEBA_AVATAR_BATCH_SIZE} from './tieba-avatar-backlog.mjs'
@@ -35,6 +35,8 @@ const encode=value=>stringifyJson(canonical(validateJson(value)))
 // Public inbox work has its own queue. It must not keep pushing back idle opportunities.
 const monitoredIncoming=task=>task.kind==='activity.incoming'&&task.metadata?.trigger==='incoming'&&['tieba','bilibili'].includes(task.platform)
 const PEOPLE_START_LIMIT=3
+const qqGroupAccess=Symbol('qqGroupAccess')
+const qqGroupDenied='该群不在当前 QQ 主动群聊或群消息授权范围内，暂停主动聊天'
 const rateKey=route=>'native:tieba:model-limit:'+hash(encode([route.provider,route.model]))
 const ignoredPeerReason='主人已在插件内忽略此贴吧账号，取消排队互动'
 const tiebaPeer=target=>target.actor_uid??target.recipient_uid??target.reply_uid??target.mention?.uid
@@ -45,6 +47,18 @@ function directedTiebaIncoming(task){
     const source=JSON.parse(task.metadata.public_context).source_context
     return source?.addressed_to_self===true&&['explicit_reply_uid','verified_sub_reply_quote','verified_post_quote','structured_mention_uid'].includes(source.recipient_verification)
   }catch{return false}
+}
+// Tieba also uses a mention part for the automatic “回复 某人” prefix.
+// Only a verified @ in the post itself or the official at-me feed gets priority.
+function verifiedTiebaMention(context,account,actor,message,proof){
+  if(!account||!actor||actor===account||!message||proof!=='reply:'+message)return false
+  let value
+  try{value=JSON.parse(context)}catch{return false}
+  const source=value?.source_context
+  return source?.platform==='tieba'&&source.visibility==='public'&&source.current_speaker_uid===actor&&
+    source.account_self_uid===account&&source.mentioned_self===true&&
+    Array.isArray(source.mentioned_uids)&&source.mentioned_uids.includes(account)&&
+    (value.notification_kind==='mention'||source.recipient_verification==='structured_mention_uid'||source.explicit_self_mention===true)
 }
 function targetOf(value){
   const result=validateJson(value,{object:true,maxBytes:512*1024})
@@ -265,7 +279,8 @@ export class NativeActivity {
       JOIN actions post ON post.id=json_extract(carrier.target_json,'$.action_id')
       WHERE carrier.platform='tieba' AND carrier.kind='activity.incoming' AND carrier.status='queued'
         AND json_extract(carrier.metadata_json,'$.execution')='publication'
-        AND post.platform='tieba' AND post.kind='tieba.post' AND post.status IN ('queued','blocked')
+        AND post.platform='tieba' AND post.kind IN ('tieba.post','tieba.reply') AND post.status IN ('queued','blocked')
+        AND json_extract(post.metadata_json,'$.scheduled_reply') IS NULL
       ORDER BY carrier.created_at,carrier.id`).all()
     const posts=[]
     for(const row of rows){
@@ -273,7 +288,11 @@ export class NativeActivity {
       if(task.metadata.trigger!=='manual'||task.metadata.lease_token||task.metadata.dispatch_started!==false)continue
       const post=this._publication(task)
       if(post.status!=='queued'||!post.approval_token||post.metadata.network_started!==false||post.metadata.lease_token)continue
-      const item={action_id:post.id,bar:post.target.bar,title:post.target.title,created_at:post.created_at,
+      const {bar,title,thread_id,post_id,sub_reply_id,reply_uid}=post.target
+      if(post.kind==='tieba.reply'&&!post_id&&numberedTiebaReply(post.body))continue
+      const item={action_id:post.id,kind:post.kind,bar,created_at:post.created_at,
+        ...(post.kind==='tieba.post'?{title}:{thread_id,...(post_id?{post_id}:{}),...(sub_reply_id?{sub_reply_id}:{}),
+          ...(reply_uid?{reply_uid}:{}),preview:post.body.slice(0,80).toWellFormed()}),
         not_before:Math.max(task.not_before,post.not_before),priority:!!task.metadata.tieba_post_priority}
       posts.push({item,task})
     }
@@ -286,7 +305,7 @@ export class NativeActivity {
     this.store._write()
     return this.store.transaction(()=>{
       const posts=this._queuedTiebaPosts(),matches=posts.filter(row=>row.item.action_id===action_id)
-      if(matches.length!==1)throw new Error('找不到唯一可优先的已授权待发主题帖。请重新查队列和回执，不要重发。')
+      if(matches.length!==1)throw new Error('找不到唯一可优先的已授权待发主题帖或回帖。定时和连载按原顺序发送，请核对队列和回执，不要重发。')
       const {task,item}=matches[0]
       const changed=!item.priority||posts[0].task.id!==task.id
       if(changed){
@@ -566,11 +585,32 @@ export class NativeActivity {
     this.store.db.prepare("UPDATE actions SET status='queued',updated_at=?,not_before=?,metadata_json=? WHERE id=?").run(now,now,encode(metadata),task.id)
     this._event({...task,status:'queued',metadata},'rate_limit_deferred')
   }
+  _qqGroupAllowed(target,p,cache){
+    const groups=p.qq?.group_conversations??[]
+    const id=target.conversation_id??(target.target==='group'?groups[0]:undefined)
+    if(!id?.startsWith('group:'))return target.target!=='group'
+    if(!(p.idle?.qq_targets??['owner','group']).includes('group'))return false
+    // Share this snapshot only within one synchronous scheduling pass.
+    let policy=cache?.get(qqGroupAccess)
+    if(!policy){
+      const access=nativePlatformDocument(this.store,'qq')?.value.qq?.access
+      policy={groups:new Set(groups),groupPolicy:access?.group_policy??'disabled',groupAllowFrom:access?.allowed_group_uids??[]}
+      cache?.set(qqGroupAccess,policy)
+    }
+    return policy.groups.has(id)&&groupAllowed(id.slice(6),policy)
+  }
+  _pausedQQGroup(task,p,cache){
+    return task.platform==='qq'&&task.kind==='activity.chat'&&task.metadata.execution==='model'&&
+      task.metadata.trigger==='autonomous'&&!this._qqGroupAllowed(task.target,p,cache)
+  }
   _gate(task,state,p,{include_batch=true,model_gate_cache}={}){
     const now=this._now(),phase=valleyDecision(now,p)
     if(p.enabled!==true)return {reason:'disabled',next_eligible_at:null}
     const maintenance=isCoreMaintenance(task)
     if(!maintenance&&!this.channel_available(task.platform))return {reason:'module_paused',next_eligible_at:null}
+    // Access can change after enqueue. Retain the original target without
+    // repeatedly leasing a model slot for a conversation QQ cannot open.
+    if(this._pausedQQGroup(task,p,model_gate_cache))return {reason:'qq_group_denied',next_eligible_at:null,detail:qqGroupDenied}
     const block=maintenance?null:this._block(state,task.platform)
     if(block)return {reason:'platform_blocked',next_eligible_at:block.until??null,detail:block.reason}
     const platformState=maintenance?null:this.store.getDocument('platform-state-'+task.platform)?.value
@@ -607,17 +647,19 @@ export class NativeActivity {
     const source=task.source_evidence_id?this.store.db.prepare("SELECT source_at FROM evidence WHERE id=? AND platform='tieba' AND direction='in' AND source_type='user'").get(task.source_evidence_id):null
     return tiebaThreadReplyPaused(this.store.getDocument('tieba')?.value.tieba,task.target.thread_id,this._now(),source?.source_at,{unknown_source_blocks:true})
   }
-  _priorityTiebaReplies(tasks){
-    const priority=new Map()
-    if(!tasks.some(task=>task.platform==='tieba'&&task.kind==='activity.incoming'))return priority
+  _tiebaReplyOrder(tasks,account=tiebaPublicEventAccount(this.store)){
+    const priority=new Map(),mentions=new Set()
+    if(!tasks.some(task=>task.platform==='tieba'&&task.kind==='activity.incoming'))return {priority,mentions}
     const uids=new Map(this.store.db.prepare("SELECT platform_uid FROM platform_identities WHERE namespace='tieba' AND role='person' AND json_type(metadata_json,'$.owner_priority_reply')='true'").all().map(row=>[row.platform_uid,4]))
     const docId=this.store.getDocument('settings')?.value.platform_document_ids?.tieba??'tieba'
     const config=this.store.getDocument(docId)?.value.tieba??{},threads=new Set(config.priority_reply_threads??[])
     const now=this._now(),temporary=config.reply_tone_overrides??[]
     for(const rule of temporary)if(rule.priority===true&&now<rule.until)uids.set(rule.actor_uid,Math.max(2,uids.get(rule.actor_uid)??0))
-    if(!uids.size&&!threads.size&&!tasks.some(task=>task.metadata.avatar_followup_of))return priority
-    const source=this.store.db.prepare("SELECT 1 FROM evidence WHERE id=? AND platform='tieba' AND direction='in' AND source_type='user' AND visibility='public' AND actor_uid=? AND conversation_id=? AND text=?")
-    const original=this.store.db.prepare(`SELECT json_extract(a.target_json,'$.actor_uid') uid
+    if(!account&&!uids.size&&!threads.size&&!tasks.some(task=>task.metadata.avatar_followup_of))return {priority,mentions}
+    const source=this.store.db.prepare("SELECT source_message_id FROM evidence WHERE id=? AND platform='tieba' AND direction='in' AND source_type='user' AND visibility='public' AND actor_uid=? AND conversation_id=? AND text=?")
+    const original=this.store.db.prepare(`SELECT e.actor_uid uid,e.source_message_id proof,
+      json_extract(a.target_json,'$.source_message_id') message,
+      CASE WHEN json_extract(a.metadata_json,'$.human')=1 THEN json_extract(a.metadata_json,'$.public_context') END context
       FROM actions a JOIN evidence e ON e.id=a.source_evidence_id AND e.actor_uid=json_extract(a.target_json,'$.actor_uid')
       WHERE a.platform='tieba' AND a.kind='activity.incoming' AND json_extract(a.metadata_json,'$.execution')='model'
       AND json_extract(a.metadata_json,'$.batch_id')=? AND json_extract(a.target_json,'$.channel')='comment'
@@ -633,17 +675,24 @@ export class NativeActivity {
         if(linked.kind!=='tieba.reply')continue
         const target=linked.target
         const batch=linked.metadata.prepared_in?.round_id
-        const matches=!target.reply_uid&&batch&&target.post_id?original.all(batch,target.thread_id,target.post_id,target.sub_reply_id??''):[]
-        const rank=Math.max(threads.has(target.thread_id)?3:0,uids.get(target.reply_uid??(matches.length===1?matches[0].uid:''))??0)
+        const matches=batch&&target.post_id?original.all(batch,target.thread_id,target.post_id,target.sub_reply_id??''):[]
+        const origin=matches.length===1?matches[0]:null
+        if(origin&&(!target.reply_uid||target.reply_uid===origin.uid)&&origin.message===(target.sub_reply_id||target.post_id)&&
+          verifiedTiebaMention(origin.context,account,origin.uid,origin.message,origin.proof))mentions.add(task.id)
+        const rank=Math.max(threads.has(target.thread_id)?3:0,uids.get(target.reply_uid??origin?.uid)??0)
         if(rank)priority.set(task.id,rank)
-      }else if(task.metadata.human===true&&task.target.channel==='comment'&&source.get(task.source_evidence_id,task.target.actor_uid,task.target.conversation_id,task.body)){
+      }else if(task.metadata.human===true&&task.target.channel==='comment'){
         const target=task.target,conversation=target.conversation_id
+        const proof=source.get(task.source_evidence_id,target.actor_uid,conversation,task.body)
+        if(!proof)continue
         const inThread=conversation==='thread:'+target.thread_id||conversation?.startsWith('thread:'+target.thread_id+':')
+        if(inThread&&target.source_message_id===(target.sub_reply_id||target.post_id)&&
+          verifiedTiebaMention(task.metadata.public_context,account,target.actor_uid,target.source_message_id,proof.source_message_id))mentions.add(task.id)
         const rank=Math.max(inThread&&task.metadata.avatar_followup_of?5:0,inThread&&threads.has(target.thread_id)?3:0,uids.get(target.actor_uid)??0)
         if(rank)priority.set(task.id,rank)
       }
     }
-    return priority
+    return {priority,mentions}
   }
   _idle(state,p){
     const now=this._now(),cfg=p.idle??{},phase=valleyDecision(now,p)
@@ -675,8 +724,9 @@ export class NativeActivity {
         (task.kind!=='activity.incoming'||ACTIVE.includes(task.status)||['ready','batching'].includes(this._gate(task,state,p,gateOptions).reason)))
     })
     if(platforms.length&&now>=state.value.idle.next_explore_at)choices.push({kind:'explore',at:state.value.idle.next_explore_at})
-    const chats=this.channel_available('qq')?qqProactiveTargets(p):[]
-    if(globalIdle&&!foregroundReady&&chats.length&&!pending.some(task=>task.platform==='qq')&&!this._block(state,'qq')&&!quietDecision(now,p).quiet&&now>=state.value.idle.next_chat_at)choices.push({kind:'chat',at:state.value.idle.next_chat_at})
+    const chats=this.channel_available('qq')?qqProactiveTargets(p).filter(target=>this._qqGroupAllowed(target,p,gateOptions.model_gate_cache)):[]
+    const pendingChat=pending.some(task=>task.platform==='qq'&&(task.status!=='queued'||!this._pausedQQGroup(task,p,gateOptions.model_gate_cache)))
+    if(globalIdle&&!foregroundReady&&chats.length&&!pendingChat&&!this._block(state,'qq')&&!quietDecision(now,p).quiet&&now>=state.value.idle.next_chat_at)choices.push({kind:'chat',at:state.value.idle.next_chat_at})
     const next=choices.sort((a,b)=>a.at-b.at)[0]
     if(next?.kind==='explore'){
       const platform=platforms[state.value.idle.explore_cursor%platforms.length]
@@ -819,7 +869,16 @@ export class NativeActivity {
       }
       // Once an inbox batch finishes, let an already-due exploration take its
       // turn. Continuous new replies cannot starve that platform indefinitely.
-      const priorityReplies=this._priorityTiebaReplies(ready)
+      const account_uid=tiebaPublicEventAccount(this.store)
+      const publishing=ready.some(task=>task.platform==='tieba'&&task.metadata.execution==='publication')
+        ?active.filter(task=>task.platform==='tieba'&&task.metadata.execution==='publication'):[]
+      const {priority:priorityReplies,mentions}=this._tiebaReplyOrder([...ready,...publishing],account_uid)
+      // Preserve the exploration turn when only ordinary comments are waiting.
+      const mentionDue=ready.some(task=>task.metadata.execution==='model'&&mentions.has(task.id))
+      // Several publication slots can preflight at once. An ordinary reply
+      // must not win the shared cooldown while an @ reply is being checked.
+      const sendingMentionRank=publishing.reduce((rank,task)=>mentions.has(task.id)?Math.max(rank,priorityReplies.get(task.id)??0):rank,-1)
+      const sendingPriority=publishing.some(task=>task.metadata.tieba_post_priority)
       const directedReplies=new Set(ready.filter(directedTiebaIncoming).map(task=>task.id))
       const scheduledReplies=new Set()
       if(queued.some(task=>task.platform==='tieba'&&task.metadata.execution==='publication')){
@@ -829,8 +888,11 @@ export class NativeActivity {
       ready.sort((a,b)=>Number(b.metadata.execution==='publication')-Number(a.metadata.execution==='publication')||
         Number(scheduledReplies.has(b.id))-Number(scheduledReplies.has(a.id))||
         (b.metadata.tieba_post_priority??0)-(a.metadata.tieba_post_priority??0)||
-        Number(b.metadata.trigger==='manual')-Number(a.metadata.trigger==='manual')||Number(dueExploration.has(b.id))-Number(dueExploration.has(a.id))||(priorityReplies.get(b.id)??0)-(priorityReplies.get(a.id)??0)||Number(directedReplies.has(b.id))-Number(directedReplies.has(a.id))||Number(b.metadata.human)-Number(a.metadata.human)||a.created_at-b.created_at||a.id.localeCompare(b.id))
-      const avatarScope={thread_id:tiebaConfig?.avatar_campaign_thread_id,account_uid:tiebaPublicEventAccount(this.store),now:this._now()}
+        Number(b.metadata.trigger==='manual')-Number(a.metadata.trigger==='manual')||
+        (!mentionDue&&Number(dueExploration.has(b.id))-Number(dueExploration.has(a.id)))||
+        (priorityReplies.get(b.id)??0)-(priorityReplies.get(a.id)??0)||Number(mentions.has(b.id))-Number(mentions.has(a.id))||
+        Number(directedReplies.has(b.id))-Number(directedReplies.has(a.id))||Number(b.metadata.human)-Number(a.metadata.human)||a.created_at-b.created_at||a.id.localeCompare(b.id))
+      const avatarScope={thread_id:tiebaConfig?.avatar_campaign_thread_id,account_uid,now:this._now()}
       const publicEvidence=this.store.db.prepare(`SELECT actor_uid,conversation_id,source_message_id,text,source_at FROM evidence
         WHERE id=? AND platform='tieba' AND direction='in' AND kind='message' AND source_type='user' AND visibility='public'
         AND status IN ('confirmed','pending','uncertain')`)
@@ -859,6 +921,12 @@ export class NativeActivity {
           // Both ordinary topics and replies use the same Tieba cooldown.
           // Let a live scheduled slot use it first, including while it waits.
           if(scheduledReplies.size&&first.platform==='tieba'&&['tieba.reply','tieba.post'].includes(linked.kind)&&!scheduledReplies.has(first.id))continue
+          // While the owner's choice is in preflight, a faster parallel worker
+          // must not take its publication slot. Already leased work is untouched.
+          if(sendingPriority&&['tieba.reply','tieba.post'].includes(linked.kind)&&!scheduledReplies.has(first.id))continue
+          if(sendingMentionRank>=0&&first.platform==='tieba'&&['tieba.reply','tieba.post'].includes(linked.kind)&&
+            !scheduledReplies.has(first.id)&&!first.metadata.tieba_post_priority&&!mentions.has(first.id)&&
+            (priorityReplies.get(first.id)??0)<=sendingMentionRank)continue
         }
         const domain=this._batchDomain(first)
         const modelSelection=encode(first.metadata.model_selection??null)
@@ -1077,8 +1145,9 @@ export class NativeActivity {
         const wakeLimit=task.metadata.trigger==='autonomous'&&budget.autonomous_wakes>=budget.daily_wake_limit
         if(wakeLimit)gate={reason:'budget',next_eligible_at:shanghaiTime(now).midnight+86400000}
       }
-      const display_status=gate.reason==='platform_blocked'?'blocked':ACTIVE.includes(task.status)?'running':task.status
-      return {id:task.id,platform:task.platform,kind:task.kind,status:task.status,display_status,execution:task.metadata.execution,trigger:task.metadata.trigger,created_at:task.created_at,updated_at:task.updated_at,not_before:task.not_before,batch_id:task.metadata.batch_id??'',...(task.target.round_limits?{round_limits:{...task.target.round_limits}}:{}),reason:task.metadata.last_error||gate.reason,next_eligible_at:gate.next_eligible_at}
+      const display_status=['platform_blocked','qq_group_denied'].includes(gate.reason)?'blocked':ACTIVE.includes(task.status)?'running':task.status
+      const reason=gate.reason==='qq_group_denied'?gate.detail:task.metadata.last_error||gate.reason
+      return {id:task.id,platform:task.platform,kind:task.kind,status:task.status,display_status,execution:task.metadata.execution,trigger:task.metadata.trigger,created_at:task.created_at,updated_at:task.updated_at,not_before:task.not_before,batch_id:task.metadata.batch_id??'',...(task.target.round_limits?{round_limits:{...task.target.round_limits}}:{}),reason,next_eligible_at:gate.next_eligible_at}
     }
     const events=tasks.map(describe)
     const counters={queued:0,running:0,blocked:0,draft:0,unknown:0,completed:0}

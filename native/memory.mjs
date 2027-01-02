@@ -168,7 +168,14 @@ export class NativeMemory {
     if(row.scope==='platform')return row.platform===context.platform
     return row.scope==='conversation'&&!!context.conversation_id&&row.platform===context.platform&&row.conversation_id===context.conversation_id
   }
-  _canEvidence(row,context){return !!row&&inHistoryWindow(row.source_at,context.history_since)&&visible(row,context)&&nativeMemorySourceReadPolicy({store:this.store,evidence:row}).allowed}
+  _canEvidence(row,context){
+    if(!row||!inHistoryWindow(row.source_at,context.history_since)||!visible(row,context)||!nativeMemorySourceReadPolicy({store:this.store,evidence:row}).allowed)return false
+    if(row.source?.pipeline!=='owner-shared-teaching'||context.owner_authorized)return true
+    return !!this.store.db.prepare(`SELECT 1 FROM relations r JOIN memory_entries m ON m.id=r.subject_id
+      WHERE r.object_kind='evidence' AND r.object_id=? AND r.relation='supported_by' AND r.subject_kind='memory_entry'
+      AND m.subcategory='shared_teaching' AND m.status='active' AND m.visibility='public' AND m.content=?
+      AND (m.valid_until IS NULL OR m.valid_until>?) LIMIT 1`).get(row.id,row.text,this._now())
+  }
   _canJournal(row,context){
     if(!row||!visible(row,context)||!inHistoryWindow(row.source_at,context.history_since))return false
     const metadata=row.metadata??JSON.parse(row.metadata_json??'{}')

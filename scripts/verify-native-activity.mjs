@@ -232,11 +232,36 @@ try{
     assert.equal(captures.at(-1).kind,'activity.explore','continuous ready comments yield a turn to due exploration after one inbox batch')
   }
   const idle=fixture('idle',{policy:idlePolicy})
+  idle.store.putDocument({id:'qq',type:'platform_settings',value:{platform:'qq',enabled:true,qq:{access:{group_policy:'open'}}}})
   idle.store.putDocument({id:'activity:state',type:'activity_state',value:{idle:{last_activity_at:clock-1000,next_explore_at:clock-200,next_chat_at:clock-100,explore_cursor:0,chat_cursor:0},blocks:[]}})
   assert.equal((await idle.activity.tick()).platform,'bilibili');assert.equal(idle.store.getDocument('activity:state').value.idle.explore_cursor,1)
   assert.equal((await idle.activity.tick()).platform,'qq');assert.equal(captures.at(-1).tasks[0].target.target,'owner')
   clock+=201
   assert.equal((await idle.activity.tick()).platform,'tieba');assert.equal((await idle.activity.tick()).platform,'qq');assert.equal(captures.at(-1).tasks[0].target.conversation_id,'group:one')
+
+  {
+    const policy=structuredClone(idlePolicy)
+    policy.idle.explore_platforms=[];policy.idle.qq_targets=['group']
+    policy.qq.group_conversations=['group:20001','group:20002']
+    const {store,activity}=fixture('qq-group-access',{policy})
+    const allow=ids=>store.putDocument({id:'qq',type:'platform_settings',expected_revision:store.getDocument('qq')?.revision??0,
+      value:{platform:'qq',enabled:true,qq:{access:{group_policy:'allowlist',allowed_group_uids:ids}}}})
+    allow(['20001'])
+    const old=activity.enqueue({platform:'qq',kind:'chat',target:{target:'group',conversation_id:'group:20001'}}).task
+    allow(['20002'])
+    for(let i=0;i<3;i++)assert.equal((await activity.tick({idle:false})).dispatched,false)
+    const paused=activity.status().tasks.find(t=>t.id===old.id)
+    assert.equal(paused.display_status,'blocked');assert.match(paused.reason,/群消息授权/)
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM actions WHERE kind='model.reservation'").get().n,0)
+    clock+=policy.idle.chat_every_ms+1
+    assert.equal((await activity.tick()).status,'completed')
+    assert.equal(captures.at(-1).tasks[0].target.conversation_id,'group:20002')
+    assert.equal(activity.get(old.id).status,'queued')
+    assert.equal(activity.get(old.id).target.conversation_id,'group:20001')
+    allow(['20001'])
+    assert.equal((await activity.tick({idle:false})).status,'completed')
+    assert.equal(captures.at(-1).tasks[0].id,old.id)
+  }
 
   const publishing=fixture('publication',{publication_runner:async(batch,c)=>{
     publicationCalls++;c.mark_started();c.record_usage({total_tokens:0})
@@ -285,9 +310,9 @@ try{
   assert.equal(prioritized.activity.get(unverifiedPeer.id).status,'queued')
   const priorityUntil=clock+1
   prioritized.store.putDocument({id:'tieba',type:'platform_settings',value:{platform:'tieba',enabled:true,tieba:{reply_tone_overrides:[{actor_uid:'200',until:priorityUntil,instruction:'合成语气',priority:true}]}}})
-  assert.deepEqual([...prioritized.activity._priorityTiebaReplies([normalPeer,unverifiedPeer,priorityPeer])],[[normalPeer.id,2],[priorityPeer.id,4]])
+  assert.deepEqual([...prioritized.activity._tiebaReplyOrder([normalPeer,unverifiedPeer,priorityPeer]).priority],[[normalPeer.id,2],[priorityPeer.id,4]])
   clock=priorityUntil
-  assert.deepEqual([...prioritized.activity._priorityTiebaReplies([normalPeer,unverifiedPeer,priorityPeer])],[[priorityPeer.id,4]])
+  assert.deepEqual([...prioritized.activity._tiebaReplyOrder([normalPeer,unverifiedPeer,priorityPeer]).priority],[[priorityPeer.id,4]])
   const queuePublication=(postId,batch)=>{
     const prepared=priorityOutbox.prepare({platform:'tieba',kind:'tieba.reply',target:{thread_id:'123',post_id:postId},body:'合成回复',approval:'authorized',idempotency_key:'pub:'+postId}).action
     if(batch){
@@ -306,10 +331,70 @@ try{
 
   const priorityDocument=prioritized.store.getDocument('tieba')
   prioritized.store.putDocument({id:priorityDocument.id,type:priorityDocument.type,expected_revision:priorityDocument.revision,value:{...priorityDocument.value,tieba:{...priorityDocument.value.tieba,priority_reply_threads:['123']}}})
-  assert.deepEqual([...prioritized.activity._priorityTiebaReplies([normalPeer,unverifiedPeer,priorityPeer])],[[normalPeer.id,3],[priorityPeer.id,4]])
-  assert.equal(prioritized.activity._priorityTiebaReplies([{...normalPeer,target:{...normalPeer.target,thread_id:'456'}}]).has(normalPeer.id),false)
+  assert.deepEqual([...prioritized.activity._tiebaReplyOrder([normalPeer,unverifiedPeer,priorityPeer]).priority],[[normalPeer.id,3],[priorityPeer.id,4]])
+  assert.equal(prioritized.activity._tiebaReplyOrder([{...normalPeer,target:{...normalPeer.target,thread_id:'456'}}]).priority.has(normalPeer.id),false)
   const pendingPublication=prioritized.activity._get(prioritized.store.db.prepare("SELECT id FROM actions WHERE json_extract(target_json,'$.action_id')=?").get(regularPublication).id)
-  assert.equal(prioritized.activity._priorityTiebaReplies([pendingPublication]).get(pendingPublication.id),3)
+  assert.equal(prioritized.activity._tiebaReplyOrder([pendingPublication]).priority.get(pendingPublication.id),3)
+
+  {
+    const policy=structuredClone(basePolicy)
+    policy.batching.max_publications_per_platform=4
+    const self='90071992547409931234',peer='201',pinned='202'
+    const {activity,store}=fixture('tieba-mention-order',{policy,publication_runner:async(batch,c)=>{
+      const action=batch.publication,lease=box.lease(action.id,{authorization:action.approval_token,expected_digest:action.request_digest})
+      if(action.id===atDraft.id)await hold
+      c.mark_started()
+      box.markNetworkStarted(action.id,lease.lease_token)
+      box.finish(action.id,{lease_token:lease.lease_token,outcome:'confirmed',proof:{accepted:true,server_id:'sent-'+action.id,source:'server_receipt'}})
+      return {status:'completed'}
+    }})
+    const memory=new NativeMemory(store),box=new NativeOutbox({store,now:()=>clock})
+    store.upsertPlatformIdentity({namespace:'tieba',platform_uid:self,role:'account'})
+    const queue=(id,actor_uid,source,notification_kind)=>{
+      const conversation_id='thread:123:45',body='合成来信 @助手 '+id
+      const evidence=memory.recordEvidence({platform:'tieba',conversation_id,actor_uid,direction:'in',kind:'message',text:body,
+        visibility:'public',source_type:'user',source:{kind:'user'},source_message_id:'reply:'+id,source_at:clock++})
+      const target={bar:'合成',channel:'comment',thread_id:'123',post_id:'45',sub_reply_id:id,source_message_id:id,conversation_id,actor_uid,reply_uid:actor_uid}
+      const source_context={platform:'tieba',visibility:'public',account_self_uid:self,current_speaker_uid:actor_uid,
+        addressed_to_self:true,recipient_verification:'explicit_reply_uid',mentioned_self:true,mentioned_uids:[self],reply_to_uid:self,...source}
+      return activity.enqueueIncoming({platform:'tieba',kind:'incoming',trigger:'incoming',human:true,heavy:false,body,
+        idempotency_key:id,source_evidence_id:evidence.id,target},{public_context:JSON.stringify({source_context,notification_kind})}).task
+    }
+    const ordinary=queue('101',peer,{}),other=queue('102','203',{mentioned_uids:['777']},'mention')
+    const wrongAccount=queue('103','204',{account_self_uid:'777',mentioned_uids:['777']},'mention')
+    const at=queue('104',peer,{recipient_verification:'structured_mention_uid',reply_to_uid:null},'mention')
+    const mixed=queue('105','205',{reply_to_uid:'777',addressed_to_self:false,explicit_self_mention:true})
+    assert.deepEqual([...activity._tiebaReplyOrder([ordinary,other,wrongAccount,at,mixed]).mentions],[at.id,mixed.id])
+    const pinnedTask=queue('106',pinned,{})
+    store.upsertPlatformIdentity({namespace:'tieba',platform_uid:pinned,metadata:{owner_priority_reply:true}})
+    const tick=execution=>activity.tick({idle:false,platform:'tieba',execution})
+    assert.deepEqual((await tick('model')).task_ids,[pinnedTask.id])
+    const batch=await tick('model')
+    assert.deepEqual(batch.task_ids,[at.id,ordinary.id],'the @ leads even within one sender and floor')
+    const draft=(id,uid=peer)=>{
+      const action=box.prepare({platform:'tieba',kind:'tieba.reply',target:{thread_id:'123',post_id:'45',sub_reply_id:id,reply_uid:uid},
+        body:'回复 '+id,approval:'authorized',idempotency_key:'reply:'+id+':'+uid}).action
+      store.db.prepare("UPDATE actions SET metadata_json=json_set(metadata_json,'$.prepared_in.round_id',?) WHERE id=?").run(batch.batch_id,action.id)
+      const carrier=activity.enqueuePublication({platform:'tieba',action_id:action.id}).task
+      activity.activatePublication(carrier.id,{expected_digest:carrier.request_digest})
+      clock++
+      return {id:action.id,carrier:activity.get(carrier.id)}
+    }
+    const older=draft('101'),wrongPeer=draft('104','206'),atDraft=draft('104')
+    assert.deepEqual([...activity._tiebaReplyOrder([older.carrier,wrongPeer.carrier,atDraft.carrier]).mentions],[atDraft.carrier.id])
+    let release
+    const hold=new Promise(resolve=>{release=resolve})
+    const sending=tick('publication')
+    try{
+      assert.equal(activity.get(atDraft.carrier.id).status,'leased')
+      assert.equal((await tick('publication')).dispatched,false,'a parallel slot cannot take the cooldown from the @ reply')
+      assert.equal(box.get(older.id).status,'queued')
+    }finally{release()}
+    assert.equal((await sending).status,'completed')
+    assert.equal(box.get(atDraft.id).status,'confirmed')
+    assert.equal((await tick('publication')).status,'completed')
+    assert.equal(box.get(older.id).status,'confirmed')
+  }
 
   const failedPublish=fixture('publication-unknown',{publication_runner:async(batch,c)=>{publicationCalls++;c.mark_started();return {status:'unknown'}}})
   const unknownOutbox=new NativeOutbox({store:failedPublish.store,now:()=>clock}),unknownDraft=unknownOutbox.prepare({platform:'bilibili',kind:'bilibili.comment',target:{object_id:'5'},body:'未知发表结果',approval:'authorized'}).action

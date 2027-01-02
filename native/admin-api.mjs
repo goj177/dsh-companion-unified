@@ -13,7 +13,7 @@ import {NativeChannelModules,channelModuleIds,nativeModuleEnabled,tiebaModeratio
 
 export const NATIVE_ADMIN_BASE='/api/companion/v3'
 const PLATFORMS=['qq','bilibili','tieba']
-const WORKFLOW_CONTROL_KEYS=['enabled',...PLATFORMS,'activity','origin_reminder','offline_tools']
+const WORKFLOW_CONTROL_KEYS=['enabled',...PLATFORMS,'activity','origin_reminder','offline_tools','public_tools']
 const WORKFLOW_TRACE_PLATFORMS=[...PLATFORMS,'harness']
 const EDITABLE_DOCUMENTS=new Set(['settings','activity','mood','hormone','speech','learning','learning-loop','qq','tieba','bilibili','bilibili-inbox'])
 const PRIVATE_FIELD=/^(?:access_token|refresh_token|api_key|app_secret|password|credentials?|credential_ref|cookies?|csrf|bili_jct|sessdata|buvid\d*|bduss|stoken)$/i

@@ -2,6 +2,7 @@
 import { NativeStore } from './store.mjs'
 import {Worker} from 'node:worker_threads'
 import {ownerPeopleDetail} from './people-detail.mjs'
+import {linkedPeers} from './peer-links.mjs'
 import { rankAllContactsForOwner,rankContacts,renderFamiliarContext } from './contacts.mjs'
 import { fields,platformName,positiveReceipt,directlySupports,uncertain } from './memory-rules.mjs'
 
@@ -285,7 +286,44 @@ export class NativePeople{
     const actor=ctx.actor??(token(ctx.actor_uid)&&ctx.platform?{namespace:ctx.platform,platform_uid:ctx.actor_uid}:undefined)
     if(ctx.actor_entity_id!==undefined&&(!nativeId(ctx.actor_entity_id)||actor&&identityMap.get(idKey(actor.namespace,actor.platform_uid))?.entity_id!==ctx.actor_entity_id))throw new Error('熟人上下文actor实体与稳定身份不符')
     const rankingContext={platform:ctx.platform??'',actor,mentioned_identities:ctx.mentioned_identities,participant_identities:ctx.participant_identities,now},options={sharing:ctx.sharing??settings.sharing??'global',maxPeople:ctx.max_people??settings.max_people??3,maxChars:ctx.max_context_chars??settings.max_context_chars??180}
-    if(ctx.public_summary_enabled===true&&settings.public_summary_enabled!==false){const ids=new Set(rankContacts(rows,rankingContext,options).map(row=>row.id));for(const row of rows)if(ids.has(row.id))row.public_summary=this._publicSummary(row.id,ctx,identityMap,now)}
-    return renderFamiliarContext(rows,rankingContext,options)
+    const linked=options.sharing==='global'?linkedPeers(this.store,ctx):[]
+    const ids=new Set(linked.map(peer=>peer.entity_id))
+    let contacts=rows
+    if(ids.size>1){
+      // Share familiarity, not the linked names, private notes or authority.
+      // The source rows and the owner's per-platform history remain intact.
+      const group=rows.filter(r=>ids.has(r.id)),current=group.find(r=>r.id===ctx.actor_entity_id)
+      if(current&&group.length===ids.size){
+        const merged={...current}
+        for(const key of ['observed_interactions','inbound_count','outbound_count'])
+          merged[key]=group.reduce((sum,r)=>sum+count(r[key]),0)
+        merged.active_days=Math.max(...group.map(r=>count(r.active_days)))
+        const first=group.map(r=>r.first_seen_at).filter(Number.isSafeInteger)
+        if(first.length)merged.first_seen_at=Math.min(...first)
+        merged.last_seen_at=Math.max(...group.map(r=>r.last_seen_at??0))
+        contacts=[merged,...rows.filter(r=>!ids.has(r.id))]
+      }
+    }
+    if(ctx.public_summary_enabled===true&&settings.public_summary_enabled!==false){
+      const selected=new Set(rankContacts(contacts,rankingContext,options).map(row=>row.id))
+      for(const row of contacts)if(selected.has(row.id)){
+        row.public_summary=this._publicSummary(row.id,ctx,identityMap,now)
+        if(!row.public_summary&&row.id===ctx.actor_entity_id)for(const id of ids){
+          if(id===row.id)continue
+          const summary=this._publicSummary(id,ctx,identityMap,now)
+          if(summary){row.public_summary=summary;break}
+        }
+      }
+    }
+    // Neutral familiarity can travel, a private alias cannot. Use only a
+    // name observed on this platform when rendering an external conversation.
+    if(['qq','bilibili','tieba'].includes(ctx.platform)){
+      contacts=contacts.map(row=>{
+        if(!row.identities.some(peer=>peer.namespace==='qq')||ctx.platform==='qq'&&row.identities.length===1)return row
+        const current=row.identities.filter(peer=>peer.namespace===ctx.platform)
+        return {...row,display_name:current.length===1?current[0].display_name:''}
+      })
+    }
+    return renderFamiliarContext(contacts,rankingContext,options)
   }
 }

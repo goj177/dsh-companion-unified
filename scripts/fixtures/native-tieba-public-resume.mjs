@@ -73,6 +73,13 @@ export async function verifyTiebaPublicResume({legacy,candidate,load,withCore,ti
   }
 
   await withProvider(legacy,async({tieba,activity,outbox,store})=>{
+    // Fresh modular releases leave all channels uninstalled. Model a user
+    // who already installed Tieba before switching to the candidate.
+    if(legacy.manifest.files?.includes('native/channel-modules.mjs')){
+      const {NativeChannelModules}=await load(legacy,'channel-modules')
+      const modules=new NativeChannelModules({store}),row=modules.list().find(module=>module.id==='tieba')
+      if(!row.installed)modules.change({id:'tieba',operation:'install',expected_revision:row.revision})
+    }
     const binding=store.upsertPlatformIdentity({namespace:'tieba',platform_uid:account,role:'account',display_name:'合成登录账号'})
     const settings=store.getDocument('tieba')
     store.putDocument({id:settings.id,type:settings.type,expected_revision:settings.revision,

@@ -22,6 +22,8 @@ export function isWorkflowContextSnapshot(message) {
       !Array.isArray(message.content)||message.content.length!==1) return false
   const [entry]=message.content
   if(entry?.type!=='text'||typeof entry.text!=='string')return false
+  if(source?.kind==='ptc-mode')return Object.keys(source).length===1&&
+    entry.text==='<system-reminder>\nThis session has a fresh persistent PTC environment for `cua_run_code`. Recreate variables and object handles before using them. Check files and completed external actions before repeating work.\n</system-reminder>'
   // The first turn in a private scheduled session can also include the SDK's
   // initial workspace instructions and skill catalog as user-role messages.
   const reminder=entry.text.startsWith('<system-reminder>\n')&&entry.text.endsWith('\n</system-reminder>')
@@ -106,6 +108,8 @@ function toolContinuationNotice(result) {
       : `原帖文比较任务的 MCP 当前不可用（${result.status}）${result.artifact_id?'，工具编号 '+result.artifact_id:''}。根据原任务决定换办法或结束。`
   }
   const label = stringifyJson({name:result.tool_name, description:typeof result.description==='string'?result.description:''})
+  if(result.status==='ready'&&result.tieba_priority===true)
+    return `原任务的贴吧插队工具已验证并启用，编号 ${result.artifact_id}。按原指令用 companion_workflow 的 invoke 提交该编号，宿主只会对原候选中的一条调整顺序。以 tieba_priority 回执为准，no_match 表示未选中，queued 表示还在排队。不要另发原稿。无需调整时用 decide 结束。`
   if (result.status === 'ready') return `原任务的 MCP 已通过隔离验证并启用，编号 ${result.artifact_id}。工具登记资料 ${label}。仍需要时用 companion_workflow 的 invoke 提交该编号，宿主会使用原任务保存的输入。也可以换办法或用 decide 结束。`
   return `原任务的 MCP 当前不可用（${result.status}）。工具登记资料 ${label}。按原任务决定换办法或结束。`
 }

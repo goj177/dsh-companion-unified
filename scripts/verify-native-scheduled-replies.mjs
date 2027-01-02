@@ -67,6 +67,7 @@ try{
   clock=start+360005
   scheduled(360,'valid-first')
   await service.pulse();await service.pulse()
+  assert.deepEqual(activity.queuedTiebaPosts().map(item=>item.action_id),[topic.action.id,ordinary.action.id])
   assert.equal(sent.length,0)
   waitUntil=start+430000
   await tick()

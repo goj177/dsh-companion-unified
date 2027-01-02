@@ -1,5 +1,7 @@
 /** Controlled native curl transport. No jar, legacy module, shell or temporary credential file. */
 import {spawn} from 'node:child_process'
+import {request} from 'node:https'
+import {createGunzip,createInflate,createBrotliDecompress} from 'node:zlib'
 
 const HOSTS=new Set(['tieba.baidu.com','tiebac.baidu.com'])
 const APP_BAWU_PATHS=new Set(['commitprison','delthread','delpost','committop','commitgood','moveTabThread'].map(path=>'/c/c/bawu/'+path))
@@ -63,12 +65,67 @@ function responseOf(rawHeaders,bytes){
   return new Response([204,205,304].includes(code)?null:bytes,{status:code,headers})
 }
 
+// Windows has no /dev/fd. Keep the body, cookies and response in memory,
+// never follow redirects and never fall back to a second transport on error.
+function windowsRequest({url,method,headers,body,mark,signal,max_bytes,request_impl}){
+  return new Promise((resolve,reject)=>{
+    let settled=false,req,res,stream,total=0
+    const chunks=[]
+    const finish=(error,response)=>{
+      if(settled)return
+      settled=true;clearTimeout(timer);signal?.removeEventListener('abort',abort)
+      if(error){stream?.destroy();res?.destroy();req?.destroy();reject(error)}else resolve(response)
+    }
+    const abort=()=>finish(failure('tieba_transport_aborted'))
+    const fail=()=>finish(failure())
+    const timer=setTimeout(abort,32000);timer.unref?.()
+    signal?.addEventListener('abort',abort,{once:true})
+    if(signal?.aborted){abort();return}
+    const receive=message=>{
+      if(settled){message.destroy();return}
+      res=message
+      res.on('error',fail);res.once('aborted',fail)
+      const encoding=(res.headers['content-encoding']??'identity').toLowerCase()
+      const decode=new Map([['gzip',createGunzip],['deflate',createInflate],['br',createBrotliDecompress]]).get(encoding)
+      if(!decode&&encoding!=='identity'){finish(failure('tieba_transport_response_invalid'));return}
+      stream=decode?res.pipe(decode()):res
+      if(stream!==res)stream.on('error',fail)
+      stream.on('data',chunk=>{
+        total+=chunk.length
+        if(total>max_bytes){finish(failure('tieba_transport_size_limit'));return}
+        chunks.push(chunk)
+      })
+      stream.once('end',()=>{
+        if(settled)return
+        try{
+          const lines=['HTTP/1.1 '+res.statusCode]
+          for(let i=0;i<res.rawHeaders.length;i+=2)lines.push(res.rawHeaders[i]+': '+res.rawHeaders[i+1])
+          const raw=Buffer.from(lines.join('\r\n'),'latin1')
+          if(raw.length>HEADER_LIMIT){finish(failure('tieba_transport_size_limit'));return}
+          finish(null,responseOf(raw,Buffer.concat(chunks)))
+        }catch{finish(failure('tieba_transport_response_invalid'))}
+      })
+    }
+    void(async()=>{
+      if(body!==null)headers.set('content-length',String(body.length))
+      headers.set('accept-encoding','gzip, deflate, br')
+      try{if(mark)await mark()}catch{finish(failure('tieba_transport_not_started'));return}
+      if(settled||signal?.aborted){abort();return}
+      try{
+        req=request_impl(url,{method,headers:Object.fromEntries(headers),agent:false,rejectUnauthorized:true,maxHeaderSize:HEADER_LIMIT},receive)
+        req.on('error',fail)
+        req.end(body??undefined)
+      }catch{fail()}
+    })()
+  })
+}
+
 /** fetch-compatible transport. The caller still owns policy/quota/leases and
  * supplies mark_network_started only for an actual publication, not every POST.
  * stdin config is withheld until spawn succeeds and that callback completes.
  */
-export function createTiebaCurlFetcher({binary='/usr/bin/curl',spawn_impl=spawn,max_bytes=8*1024*1024}={}){
-  if(typeof binary!=='string'||!binary.startsWith('/')||/[\0\r\n]/.test(binary)||typeof spawn_impl!=='function'||!Number.isSafeInteger(max_bytes)||max_bytes<1||max_bytes>64*1024*1024)throw failure('tieba_transport_invalid_input')
+export function createTiebaCurlFetcher({binary='/usr/bin/curl',spawn_impl=spawn,request_impl=request,platform=process.platform,max_bytes=8*1024*1024}={}){
+  if(typeof binary!=='string'||!binary.startsWith('/')||/[\0\r\n]/.test(binary)||typeof spawn_impl!=='function'||typeof request_impl!=='function'||!Number.isSafeInteger(max_bytes)||max_bytes<1||max_bytes>64*1024*1024)throw failure('tieba_transport_invalid_input')
   const fetcher=async(input,options={})=>{
     if(!options||typeof options!=='object'||Array.isArray(options)||Object.keys(options).some(key=>!['method','headers','body','signal','redirect','mark_network_started'].includes(key)))throw failure('tieba_transport_invalid_input')
     const url=officialUrl(input),method=options.method??'GET',signal=options.signal,mark=options.mark_network_started
@@ -76,6 +133,7 @@ export function createTiebaCurlFetcher({binary='/usr/bin/curl',spawn_impl=spawn,
     if(signal?.aborted)throw failure('tieba_transport_aborted')
     let headers,body;try{headers=requestHeaders(options.headers,url,method);body=await bodyBytes(options.body,headers,method,url.href)}catch(error){throw failure(['tieba_transport_invalid_input','tieba_transport_size_limit'].includes(error?.code)?error.code:'tieba_transport_invalid_input')}
     if(signal?.aborted)throw failure('tieba_transport_aborted')
+    if(platform==='win32')return windowsRequest({url,method,headers,body,mark,signal,max_bytes,request_impl})
     const lines=['silent','show-error','globoff','compressed','no-location','proto = "=https"','proto-redir = "=https"','max-redirs = "0"','connect-timeout = "10"','max-time = "30"','dump-header = "/dev/fd/4"','output = "-"','request = '+quote(method),'url = '+quote(url.href)]
     for(const[name,value]of headers)lines.push('header = '+quote(name+': '+value))
     if(body!==null)lines.push('data-binary = "@/dev/fd/3"')

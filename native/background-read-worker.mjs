@@ -5,6 +5,7 @@ import {NativePeople} from './people.mjs'
 import {NativePeopleSummary} from './people-summary.mjs'
 import {readNativePeopleSource} from './people-source.mjs'
 import {findNativeTiebaAvatarFollowups} from './tieba-avatar-backlog.mjs'
+import {historicalQuoteIndex} from './public-receipts.mjs'
 import {mediaShortlist} from './tieba-media-selection.mjs'
 
 // No model, channel, SDK session, publication or writable DB on this thread.
@@ -14,6 +15,7 @@ const summaries=new NativePeopleSummary({store,people,activity,
   read_source:(input,context)=>readNativePeopleSource({store,people},input,context)})
 function read(kind,input){
   switch(kind){
+    case 'bilibili_quoted_authors':return historicalQuoteIndex(store)
     case 'media':return mediaShortlist(store)
     case 'overview':return activity.overview()
     case 'recovery':return activity.publicationRecoveryPending(store.now())
